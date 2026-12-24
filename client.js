@@ -12,6 +12,8 @@ window.__ModuleLoader__.load({
 
     /** 当前插件 Host Config 在 profile 中的 entry id。 */
     const ENTRY_ID = 'dsh-openspec-delivery'
+    /** DSH pi-ai provider/model catalog 的 profile entry id。 */
+    const MODEL_ENTRY_ID = 'include:llm-pi-ai'
     /** 设置页导航注册标识。 */
     const SECTION_ID = 'openspec-delivery'
     /** 默认配置，仅在 Host 配置尚未返回时用于显示初始表单。 */
@@ -88,6 +90,34 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** 从 DSH 的 pi-ai ConfigForm 快照提取 provider/model 选项。 */
+    function normalizeCatalog(value) {
+      const providers = value && typeof value.providers === 'object' && value.providers !== null
+        ? value.providers
+        : {}
+      return { providers }
+    }
+
+    /** 返回当前 provider 下的模型选项，并保留尚未出现在目录中的当前值。 */
+    function modelOptionsFor(catalog, provider, selectedModel) {
+      const models = Array.isArray(catalog.providers?.[provider]?.models)
+        ? catalog.providers[provider].models
+        : []
+      const options = models
+        .map((model) => ({ id: typeof model?.id === 'string' ? model.id : '', name: typeof model?.name === 'string' ? model.name : '' }))
+        .filter((model) => model.id !== '')
+      if (selectedModel && !options.some((model) => model.id === selectedModel)) options.unshift({ id: selectedModel, name: selectedModel })
+      return options
+    }
+
+    /** 返回 provider 目录选项，并保留当前配置中的自定义 provider。 */
+    function providerOptionsFor(catalog, selectedProvider) {
+      const options = Object.entries(catalog.providers || {})
+        .map(([id, value]) => ({ id, name: typeof value?.displayName === 'string' && value.displayName ? value.displayName : id }))
+      if (selectedProvider && !options.some((provider) => provider.id === selectedProvider)) options.unshift({ id: selectedProvider, name: selectedProvider })
+      return options
+    }
+
     /** 读取 configForms 的当前快照，兼容宿主加载中的空状态。 */
     function readSnapshot(form) {
       try {
@@ -123,41 +153,44 @@ window.__ModuleLoader__.load({
     }
 
     /** 从配置表单读取 planner/developer/reviewer 的模型路由，供 UI 复用。 */
-    function ModelCard({ role, title, hint, draft, setDraft }) {
+    function ModelCard({ role, title, hint, draft, setDraft, catalog }) {
       const labels = isChinese()
         ? { provider: '模型提供方', model: '模型 ID' }
         : { provider: 'Provider', model: 'Model ID' }
+      const current = draft.models[role]
+      const providers = providerOptionsFor(catalog, current.provider)
+      const models = modelOptionsFor(catalog, current.provider, current.model)
       return h('section', { className: 'os-card' },
         h('h3', null, title),
         h('p', { className: 'os-hint' }, hint),
         h('div', { className: 'os-grid' },
           h('div', { className: 'os-field' },
             h('label', { htmlFor: `os-${role}-provider` }, labels.provider),
-            h('input', {
+            h('select', {
               id: `os-${role}-provider`,
-              value: draft.models[role].provider,
-              placeholder: 'feishu',
-              onChange: (event) => setDraft((current) => ({ ...current, models: { ...current.models, [role]: { ...current.models[role], provider: event.target.value } } })),
-            }),
+              value: current.provider,
+              onChange: (event) => setDraft((value) => ({ ...value, models: { ...value.models, [role]: { ...value.models[role], provider: event.target.value } } })),
+            }, providers.map((provider) => h('option', { key: provider.id, value: provider.id }, provider.name === provider.id ? provider.id : `${provider.name} (${provider.id})`))),
           ),
           h('div', { className: 'os-field' },
             h('label', { htmlFor: `os-${role}-model` }, labels.model),
-            h('input', {
+            h('select', {
               id: `os-${role}-model`,
-              value: draft.models[role].model,
-              placeholder: role === 'developer' ? 'deepseek-flash' : 'gpt-6.3-astra',
-              onChange: (event) => setDraft((current) => ({ ...current, models: { ...current.models, [role]: { ...current.models[role], model: event.target.value } } })),
-            }),
+              value: current.model,
+              onChange: (event) => setDraft((value) => ({ ...value, models: { ...value.models, [role]: { ...value.models[role], model: event.target.value } } })),
+            }, models.map((model) => h('option', { key: model.id, value: model.id }, model.name && model.name !== model.id ? `${model.name} (${model.id})` : model.id))),
           ),
         ),
       )
     }
 
     /** 插件自己的设置页主体。 */
-    function SettingsView({ form }) {
+    function SettingsView({ form, catalogForm }) {
       const zh = isChinese()
       const initial = normalizeValue(readSnapshot(form).value)
+      const initialCatalog = normalizeCatalog(readSnapshot(catalogForm).value)
       const [draft, setDraft] = React.useState(initial)
+      const [catalog, setCatalog] = React.useState(initialCatalog)
       const [saving, setSaving] = React.useState(false)
       const [status, setStatus] = React.useState('')
       const [error, setError] = React.useState('')
@@ -175,6 +208,14 @@ window.__ModuleLoader__.load({
           setDraft(normalizeValue(snapshot.value))
         })
       }, [form])
+
+      React.useEffect(() => {
+        if (!catalogForm || typeof catalogForm.subscribe !== 'function') return undefined
+        return catalogForm.subscribe((next) => {
+          const snapshot = next && next.value !== undefined ? next : readSnapshot(catalogForm)
+          setCatalog(normalizeCatalog(snapshot.value))
+        })
+      }, [catalogForm])
 
       const save = async () => {
         setSaving(true)
@@ -207,9 +248,9 @@ window.__ModuleLoader__.load({
         h('p', { className: 'os-intro' }, zh
           ? '配置方案、开发和独立 Code Review 阶段使用的模型。配置保存到当前 DSH profile；已运行的 workflow 不会被中途切换。'
           : 'Configure the models used for planning, development and independent Code Review. Settings are saved to this DSH profile; running workflows are not changed midway.'),
-        h(ModelCard, { role: 'planner', title: zh ? '方案阶段' : 'Planning stage', hint: zh ? '负责编写 OpenSpec proposal、design、tasks 和 specs。' : 'Writes the OpenSpec proposal, design, tasks and specs.', draft, setDraft }),
-        h(ModelCard, { role: 'developer', title: zh ? '开发阶段' : 'Development stage', hint: zh ? '负责按方案实现代码；review 失败时也使用该模型返工。' : 'Implements the plan and handles review fixes.', draft, setDraft }),
-        h(ModelCard, { role: 'reviewer', title: zh ? '独立审查阶段' : 'Independent review stage', hint: zh ? '只读审查实现、规格和验证结果。' : 'Reviews implementation, specifications and verification read-only.', draft, setDraft }),
+        h(ModelCard, { role: 'planner', title: zh ? '方案阶段' : 'Planning stage', hint: zh ? '负责编写 OpenSpec proposal、design、tasks 和 specs。' : 'Writes the OpenSpec proposal, design, tasks and specs.', draft, setDraft, catalog }),
+        h(ModelCard, { role: 'developer', title: zh ? '开发阶段' : 'Development stage', hint: zh ? '负责按方案实现代码；review 失败时也使用该模型返工。' : 'Implements the plan and handles review fixes.', draft, setDraft, catalog }),
+        h(ModelCard, { role: 'reviewer', title: zh ? '独立审查阶段' : 'Independent review stage', hint: zh ? '只读审查实现、规格和验证结果。' : 'Reviews implementation, specifications and verification read-only.', draft, setDraft, catalog }),
         h('details', { className: 'os-card' },
           h('summary', null, zh ? '高级交付配置' : 'Advanced delivery settings'),
           h('div', { className: 'os-grid', style: { marginTop: '12px' } },
@@ -268,13 +309,14 @@ window.__ModuleLoader__.load({
         const configForms = ctx.get('configForms', false)
         if (!slots || typeof slots.register !== 'function' || !configForms || typeof configForms.get !== 'function') return
         const form = configForms.get(ENTRY_ID)
+        const catalogForm = configForms.get(MODEL_ENTRY_ID)
         if (!form) return
         const register = () => slots.register({
           name: 'settings.section',
           id: SECTION_ID,
           order: 30,
           label: () => (isChinese() ? 'OpenSpec 交付' : 'OpenSpec delivery'),
-          inject: () => ({ form }),
+          inject: () => ({ form, catalogForm }),
         }, SettingsView)
         const dispose = typeof slots.inject === 'function'
           ? slots.inject('settings.section', register)
