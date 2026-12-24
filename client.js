@@ -254,9 +254,9 @@ window.__ModuleLoader__.load({
         strokeLinejoin: 'round',
         'aria-hidden': true,
       },
-      h('path', { d: 'M4 14V3.5A1.5 1.5 0 0 1 5.5 2h4.2L13 5.3V10' }),
-      h('path', { d: 'M9.7 2v2.6a.8.8 0 0 0 .8.8H13' }),
-      h('path', { d: 'm7.8 11.2 1.7 1.7 3.5-3.7' }),
+      h('path', { d: 'M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z' }),
+      h('path', { d: 'M14 2v5a1 1 0 0 0 1 1h5' }),
+      h('path', { d: 'm9 15 2 2 4-4' }),
       )
     }
 
