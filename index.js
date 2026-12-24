@@ -52,27 +52,28 @@ export const Config = z.object({
       provider: z.string().default(DEFAULT_MODELS.reviewer.provider).description('独立 Code Review 阶段使用的模型 provider，例如 feishu。'),
       model: z.string().default(DEFAULT_MODELS.reviewer.model).description('独立 Code Review 阶段使用的模型 ID，例如 gpt-6.3-astra。'),
     }).default(DEFAULT_MODELS.reviewer).description('独立 Code Review 阶段的模型路由。'),
-  }).default(DEFAULT_MODELS).description('方案、开发、独立审查三个阶段的模型配置；workflow 只支持 provider/model 路由。'),
+  }).default(DEFAULT_MODELS).volatile().description('方案、开发、独立审查三个阶段的模型配置；workflow 只支持 provider/model 路由。'),
   git: z.object({
     remote: z.string().default(DEFAULT_GIT.remote).description('Git 远端名称；默认 origin。'),
     baseBranch: z.string().default(DEFAULT_GIT.baseBranch).description('基准分支或提交；留空时使用 prepare 时当前分支或 HEAD。'),
     branchPrefix: z.string().default(DEFAULT_GIT.branchPrefix).description('自动创建功能分支的前缀；默认 feat/。'),
     worktreeRoot: z.string().default(DEFAULT_GIT.worktreeRoot).description('worktree 根目录；留空时使用 DSH 状态目录下的隔离目录。'),
-  }).default(DEFAULT_GIT).description('独立 worktree、功能分支与 Git 远端策略。'),
-  maxReviewRounds: z.number().default(2).description('review 失败后的最大返工轮数，必须是 0 到 5 的整数。'),
-  linkNodeModules: z.boolean().default(true).description('是否通过目录 symlink 复用主仓库 node_modules；失败时自动跳过，不降级为 junction。'),
-  stateDir: z.string().default('').description('运行状态与 worktree 存储目录；留空时使用 $DSH_HOME/storages/openspec-delivery。'),
+  }).default(DEFAULT_GIT).volatile().description('独立 worktree、功能分支与 Git 远端策略。'),
+  maxReviewRounds: z.number().default(2).volatile().description('review 失败后的最大返工轮数，必须是 0 到 5 的整数。'),
+  linkNodeModules: z.boolean().default(true).volatile().description('是否通过目录 symlink 复用主仓库 node_modules；失败时自动跳过，不降级为 junction。'),
+  stateDir: z.string().default('').volatile().description('运行状态与 worktree 存储目录；留空时使用 $DSH_HOME/storages/openspec-delivery。'),
 })
 
 /** 从 DSH 配置中提取 CLI 所需的稳定运行配置，并对异常值做保守归一化。 */
 function normalizeConfig(raw = {}) {
-  const models = raw.models && typeof raw.models === 'object' ? raw.models : {}
-  const git = raw.git && typeof raw.git === 'object' ? raw.git : {}
+  const source = unwrapVolatile(raw)
+  const models = source.models && typeof source.models === 'object' ? source.models : {}
+  const git = source.git && typeof source.git === 'object' ? source.git : {}
   const route = (role) => ({
     provider: nonEmpty(models[role]?.provider, DEFAULT_MODELS[role].provider),
     model: nonEmpty(models[role]?.model, DEFAULT_MODELS[role].model),
   })
-  const maxReviewRounds = raw.maxReviewRounds === undefined ? 2 : raw.maxReviewRounds
+  const maxReviewRounds = source.maxReviewRounds === undefined ? 2 : source.maxReviewRounds
   if (!Number.isInteger(maxReviewRounds) || maxReviewRounds < 0 || maxReviewRounds > 5) {
     throw new Error('maxReviewRounds 必须是 0-5 的整数。')
   }
@@ -91,8 +92,16 @@ function normalizeConfig(raw = {}) {
       worktreeRoot: stringValue(git.worktreeRoot),
     },
     maxReviewRounds,
-    linkNodeModules: raw.linkNodeModules !== false,
+    linkNodeModules: source.linkNodeModules !== false,
   }
+}
+
+/** 读取 DSH Schemastery `.volatile()` 引用的普通值。 */
+function unwrapVolatile(value) {
+  if (value && typeof value === 'object' && typeof value.get === 'function') return unwrapVolatile(value.get())
+  if (Array.isArray(value)) return value.map(unwrapVolatile)
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, unwrapVolatile(child)]))
+  return value
 }
 
 /** 读取非空字符串配置，空值回退默认值。 */
@@ -277,6 +286,20 @@ export function apply(ctx, rawConfig = {}) {
       log(`skill registration failed: ${String(error)}`)
     }
   })
+
+  // 自有 Settings 页面负责编辑这些 volatile fields，关闭 Host 的自动配置表单，避免重复入口。
+  if (ctx && typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['settings'], (settingsCtx) => {
+        const settings = getService(settingsCtx, 'settings')
+        if (!settings || typeof settings.configure !== 'function') return
+        const dispose = settings.configure({ auto: false }, ctx.fiber)
+        if (typeof dispose === 'function') disposers.push(dispose)
+      })
+    } catch (error) {
+      log(`settings presentation registration failed: ${String(error)}`)
+    }
+  }
 
   registerWhenAvailable(ctx, 'tools', (toolCtx) => {
     const tools = getService(toolCtx, 'tools')

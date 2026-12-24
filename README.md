@@ -10,6 +10,7 @@
 - 提供 `openspec_delivery_config`、`openspec_delivery_prepare`、`openspec_delivery_status`、`openspec_delivery_finalize`、`openspec_delivery_push_args`、`openspec_delivery_push` 工具；
 - 阶段通知只调用 DSH 原生 `workflow/phase` 事件，直接复用 `dsh-pharos`，不重复实现 Toast/Webhook；
 - 没有安装 `dsh-pharos` 时流程仍可执行，只是没有桌面提醒。
+- 安装后在 DSH **设置 → OpenSpec 交付** 中配置三个阶段的 provider/model，不需要手动编辑 `cordis.patch.yml`。
 
 ## 推荐使用入口
 

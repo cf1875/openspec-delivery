@@ -1,6 +1,6 @@
 {
   "name": "dsh-openspec-delivery",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Configurable OpenSpec plan, development, independent review and Git delivery workflow for DeepSeek Harness.",
   "private": false,
   "author": {
@@ -30,13 +30,14 @@
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./skills/*": "./skills/*"
   },
   "files": [
     "index.js",
-    "cordis.patch.yml",
+    "client.js",
     "locale/*.json",
     "docs",
     "icon.svg",
@@ -69,6 +70,16 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-settings-general",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-react"
+      ]
     }
   }
 }

@@ -6,7 +6,8 @@
 
 - [x] GitHub 仓库已创建并公开：<https://github.com/cf1875/openspec-delivery>
 - [x] SHA-256 Git 仓库已初始化；`main` 已推送
-- [x] `v0.1.0` tag 已推送
+- [x] `v0.1.0` tag 已推送（初版，未含设置页面）
+- [ ] `v0.2.0` tag 已推送（包含插件自有设置页面）
 - [x] 插件已从 `E:\MyRepository\dsh-openspec-delivery` 安装到当前 DSH profile
 - [x] `npm pack --dry-run` 已通过
 - [ ] npm 包已发布
@@ -42,7 +43,7 @@ npm view dsh-openspec-delivery version
 
 - `npm whoami` 返回你的 npm 用户名；
 - `npm publish --access public` 成功；
-- `npm view dsh-openspec-delivery version` 返回 `0.1.0`；
+- `npm view dsh-openspec-delivery version` 返回 `0.2.0`；
 - 用 npm 包在干净 DSH profile 安装一次并确认插件加载。
 
 ## B. 给 GitHub 仓库添加 `dsh-plugin` topic
@@ -73,14 +74,14 @@ git-worktree
 
 1. 打开 <https://github.com/cf1875/openspec-delivery/releases>；
 2. 点击 **Draft a new release**；
-3. 选择已经推送的 tag：`v0.1.0`；
-4. 标题填写：`dsh-openspec-delivery v0.1.0`；
-5. 发布说明复制 [CHANGELOG.md](CHANGELOG.md) 的 `0.1.0` 内容；
+3. 选择已经推送的 tag：`v0.2.0`；
+4. 标题填写：`dsh-openspec-delivery v0.2.0`；
+5. 发布说明复制 [CHANGELOG.md](CHANGELOG.md) 的 `0.2.0` 内容；
 6. 点击 **Publish release**。
 
 ### 完成标准
 
-GitHub Releases 页面能看到公开的 `dsh-openspec-delivery v0.1.0` Release。
+GitHub Releases 页面能看到公开的 `dsh-openspec-delivery v0.2.0` Release。
 
 ## D. 提交 `awesome-dsh-plugin` catalog PR
 
