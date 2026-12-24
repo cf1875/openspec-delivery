@@ -242,23 +242,21 @@ window.__ModuleLoader__.load({
     }
 
     /** 设置导航中的 OpenSpec 线性图标。 */
-    function SettingsIcon({ size = 16, active = false }) {
+    function SettingsIcon({ size = 16 }) {
       return h('svg', {
         width: size,
         height: size,
         viewBox: '0 0 16 16',
         fill: 'none',
-        stroke: 'currentColor',
-        strokeWidth: active ? 1.6 : 1.3,
+        stroke: 'var(--dsw-alias-label-primary,#303030)',
+        strokeWidth: 1.65,
         strokeLinecap: 'round',
         strokeLinejoin: 'round',
         'aria-hidden': true,
       },
-      h('path', { d: 'M3 1.5h5.5l3 3v10H3z', fill: 'none', stroke: 'currentColor', strokeWidth: active ? 1.5 : 1.2, strokeLinejoin: 'round' }),
-      h('path', { d: 'M8.5 1.5v3h3', fill: 'none', stroke: 'currentColor', strokeWidth: active ? 1.5 : 1.2, strokeLinejoin: 'round' }),
-      h('path', { d: 'M5 7h4.5M5 9.5h3.5', stroke: 'currentColor', strokeWidth: active ? 1.4 : 1.1 }),
-      h('circle', { cx: 11.5, cy: 12, r: 3.6, fill: 'none', stroke: 'currentColor', strokeWidth: active ? 1.1 : 0.8 }),
-      h('path', { d: 'm9.8 12 1.1 1.1 2.2-2.4', stroke: 'currentColor', strokeWidth: active ? 1.2 : 1, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+      h('path', { d: 'M4 14V3.5A1.5 1.5 0 0 1 5.5 2h4.2L13 5.3V10' }),
+      h('path', { d: 'M9.7 2v2.6a.8.8 0 0 0 .8.8H13' }),
+      h('path', { d: 'm7.8 11.2 1.7 1.7 3.5-3.7' }),
       )
     }
 
