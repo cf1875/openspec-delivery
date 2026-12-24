@@ -238,7 +238,6 @@ window.__ModuleLoader__.load({
         ),
         h('div', { className: 'os-status', role: 'status' }, status),
         h('div', { className: 'os-error', role: 'alert' }, error),
-        revision !== undefined ? h('p', { className: 'os-hint' }, zh ? `配置版本：${revision}` : `Configuration revision: ${revision}`) : null,
       )
     }
 
@@ -255,8 +254,9 @@ window.__ModuleLoader__.load({
         strokeLinejoin: 'round',
         'aria-hidden': true,
       },
-      h('circle', { cx: 3, cy: 8, r: 1.6, fill: 'currentColor', stroke: 'none' }),
-      h('path', { d: 'M5.4 8h3.2M10.4 5.2l2.4 2.8-2.4 2.8M8.6 5.2l2.4 2.8-2.4 2.8' }),
+      h('path', { d: 'M3.2 1.8h6.1l3.5 3.5v8.9H3.2z' }),
+      h('path', { d: 'M9.3 1.8v3.7h3.5M5.2 8h5.1M5.2 10.2h3.1' }),
+      h('path', { d: 'm5.1 12.3 1.2 1.2 2.8-3', stroke: '#14b8a6', strokeWidth: active ? 1.8 : 1.5 }),
       )
     }
 
