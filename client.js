@@ -254,6 +254,8 @@ window.__ModuleLoader__.load({
         strokeLinejoin: 'round',
         'aria-hidden': true,
       },
+      h('path', { d: 'M13.2 4.8A6.4 6.4 0 1 0 13.8 12', stroke: '#0f766e', strokeWidth: active ? 1.5 : 1.2 }),
+      h('path', { d: 'm13.2 4.8-2.1.4m2.1-.4-.7 2', stroke: '#0f766e', strokeWidth: active ? 1.5 : 1.2 }),
       h('path', { d: 'M3.2 1.8h6.1l3.5 3.5v8.9H3.2z' }),
       h('path', { d: 'M9.3 1.8v3.7h3.5M5.2 8h5.1M5.2 10.2h3.1' }),
       h('path', { d: 'm5.1 12.3 1.2 1.2 2.8-3', stroke: '#14b8a6', strokeWidth: active ? 1.8 : 1.5 }),
