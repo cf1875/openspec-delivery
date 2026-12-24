@@ -2,6 +2,8 @@
 
 当前源码已绑定公开 GitHub 仓库 `https://github.com/cf1875/openspec-delivery`，但 npm 账号尚未登录，且 GitHub 网络连接需要先恢复。npm 包名目前使用 `dsh-openspec-delivery`；正式发布前请确认这个包名可用且属于你的 npm 账号。
 
+四步后续操作请以 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 为准；本文件保留发布规则和背景说明。
+
 发布前必须完成：
 
 1. 确认 GitHub 仓库 `cf1875/openspec-delivery` 可以正常访问；

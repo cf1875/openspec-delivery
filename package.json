@@ -46,6 +46,7 @@
     "CHANGELOG.md",
     "COMPATIBILITY.md",
     "MARKET_SUBMISSION.yml",
+    "RELEASE_CHECKLIST.md",
     ".gitignore",
     "LICENSE"
   ],
