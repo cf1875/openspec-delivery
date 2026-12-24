@@ -10,7 +10,7 @@
 4. 在干净 DSH profile 做本地目录安装和新 Session 验证；
 5. 发布 npm 包：`npm publish --access public`；
 6. 给公开 GitHub 仓库添加 `dsh-plugin` topic；
-7. 向 `awesome-dsh-plugin` 提交 `data/plugins/cf1875__openspec-delivery.yml`，等待 dshmarket/Discover 同步。
+7. 复制仓库根目录的 `MARKET_SUBMISSION.yml` 到 `awesome-dsh-plugin/data/plugins/cf1875__openspec-delivery.yml`，提交 catalog PR，等待 dshmarket/Discover 同步。
 
 ## 你需要提供给我的信息
 
