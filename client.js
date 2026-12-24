@@ -254,11 +254,11 @@ window.__ModuleLoader__.load({
         strokeLinejoin: 'round',
         'aria-hidden': true,
       },
-      h('path', { d: 'M3 1.5h5.5l3 3v10H3z', fill: '#3b82f6', stroke: '#1d4ed8', strokeWidth: active ? 1.5 : 1.2, strokeLinejoin: 'round' }),
-      h('path', { d: 'M8.5 1.5v3h3', fill: '#93c5fd', stroke: '#1d4ed8', strokeWidth: active ? 1.5 : 1.2, strokeLinejoin: 'round' }),
-      h('path', { d: 'M5 7h4.5M5 9.5h3.5', stroke: '#eff6ff', strokeWidth: active ? 1.4 : 1.1 }),
-      h('circle', { cx: 11.5, cy: 12, r: 3.6, fill: '#14b8a6', stroke: '#0f766e', strokeWidth: active ? 1.1 : 0.8 }),
-      h('path', { d: 'm9.8 12 1.1 1.1 2.2-2.4', stroke: '#ecfeff', strokeWidth: active ? 1.2 : 1, strokeLinecap: 'round', strokeLinejoin: 'round' }),
+      h('path', { d: 'M3 1.5h5.5l3 3v10H3z', fill: 'none', stroke: 'currentColor', strokeWidth: active ? 1.5 : 1.2, strokeLinejoin: 'round' }),
+      h('path', { d: 'M8.5 1.5v3h3', fill: 'none', stroke: 'currentColor', strokeWidth: active ? 1.5 : 1.2, strokeLinejoin: 'round' }),
+      h('path', { d: 'M5 7h4.5M5 9.5h3.5', stroke: 'currentColor', strokeWidth: active ? 1.4 : 1.1 }),
+      h('circle', { cx: 11.5, cy: 12, r: 3.6, fill: 'none', stroke: 'currentColor', strokeWidth: active ? 1.1 : 0.8 }),
+      h('path', { d: 'm9.8 12 1.1 1.1 2.2-2.4', stroke: 'currentColor', strokeWidth: active ? 1.2 : 1, strokeLinecap: 'round', strokeLinejoin: 'round' }),
       )
     }
 
