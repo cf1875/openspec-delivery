@@ -246,10 +246,10 @@ window.__ModuleLoader__.load({
       return h('svg', {
         width: size,
         height: size,
-        viewBox: '0 0 16 16',
+        viewBox: '0 0 24 24',
         fill: 'none',
         stroke: 'var(--dsw-alias-label-primary,#303030)',
-        strokeWidth: 1.65,
+        strokeWidth: 2,
         strokeLinecap: 'round',
         strokeLinejoin: 'round',
         'aria-hidden': true,
