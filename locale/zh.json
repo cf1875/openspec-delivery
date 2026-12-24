@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "OpenSpec 交付",
-    "description": "在新的 DSH 会话中输入 /openspec-delivery <需求> 或直接用自然语言提出需求，即可运行可配置的方案→开发→独立审查→提交流程。完成 commit 后流程会停下并询问是否 push；不会自动 merge 或归档，可用 status 工具查看运行状态。dsh-pharos 阶段通知是可选的，Host tools 主要供 agent 自动化调用。",
-    "detail": "docs/DETAIL.zh.md"
+    "description": "在新的 DSH 会话中输入 /openspec-delivery <需求> 或直接用自然语言提出需求，即可运行可配置的方案→开发→独立审查→提交流程。完成 commit 后流程会停下并询问是否 push；不会自动 merge 或归档，可用 status 工具查看运行状态。dsh-pharos 阶段通知是可选的，Host tools 主要供 agent 自动化调用。"
   }
 }

@@ -39,7 +39,6 @@
     "index.js",
     "client.js",
     "locale/*.json",
-    "docs",
     "icon.svg",
     "skills/openspec-delivery",
     "README.md",
