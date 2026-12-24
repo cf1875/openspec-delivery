@@ -13,7 +13,7 @@ window.__ModuleLoader__.load({
     /** 当前插件 Host Config 在 profile 中的 entry id。 */
     const ENTRY_ID = 'dsh-openspec-delivery'
     /** DSH pi-ai provider/model catalog 的 profile entry id。 */
-    const MODEL_ENTRY_ID = 'include:llm-pi-ai'
+    const MODEL_ENTRY_ID = 'llm-pi-ai'
     /** 设置页导航注册标识。 */
     const SECTION_ID = 'openspec-delivery'
     /** 默认配置，仅在 Host 配置尚未返回时用于显示初始表单。 */
