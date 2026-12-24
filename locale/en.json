@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "OpenSpec delivery",
+    "description": "In a new DSH Session, enter /openspec-delivery <requirement> or ask in natural language to run a configurable plan → development → independent review → commit workflow. The run stops after commit and asks before push; it never auto-merges or archives. Use the status tool to inspect a run. dsh-pharos phase notifications are optional, and the Host tools are intended for agent automation.",
+    "detail": "docs/DETAIL.md"
+  }
+}

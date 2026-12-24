@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "models": {
+    "planner": {
+      "provider": "feishu",
+      "model": "gpt-6-astra"
+    },
+    "developer": {
+      "provider": "feishu",
+      "model": "deepseek-flash"
+    },
+    "reviewer": {
+      "provider": "feishu",
+      "model": "gpt-6.3-astra"
+    }
+  },
+  "git": {
+    "remote": "origin",
+    "baseBranch": "",
+    "branchPrefix": "feat/",
+    "worktreeRoot": ""
+  },
+  "maxReviewRounds": 2,
+  "linkNodeModules": true
+}

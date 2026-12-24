@@ -1,0 +1,72 @@
+{
+  "name": "dsh-openspec-delivery",
+  "version": "0.1.0",
+  "description": "Configurable OpenSpec plan, development, independent review and Git delivery workflow for DeepSeek Harness.",
+  "private": false,
+  "author": {
+    "name": "cf1875",
+    "url": "https://github.com/cf1875"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cf1875/openspec-delivery.git"
+  },
+  "homepage": "https://github.com/cf1875/openspec-delivery",
+  "bugs": {
+    "url": "https://github.com/cf1875/openspec-delivery/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "openspec",
+    "workflow",
+    "code-review",
+    "git-worktree",
+    "developer-tools",
+    "ai-delivery"
+  ],
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./skills/*": "./skills/*"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "skills/openspec-delivery",
+    "README.md",
+    "PUBLISHING.md",
+    "CHANGELOG.md",
+    "COMPATIBILITY.md",
+    ".gitignore",
+    "LICENSE"
+  ],
+  "license": "MIT",
+  "engines": {
+    "dsh": "^0.3.0-rc.5"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "0.3.0-rc.5",
+    "@deepseek-ai/schemastery": "^3.20.1"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

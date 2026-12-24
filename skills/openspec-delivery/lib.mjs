@@ -1,0 +1,783 @@
+/**
+ * OpenSpec 交付流水线的本地辅助库。
+ *
+ * 它负责 workflow 无法自己完成、且必须可靠执行的确定性操作：
+ *   1. prepare —— 从主仓库 HEAD 建独立 worktree 与新分支，写运行状态；
+ *   2. finalize —— 校验 OpenSpec 产物和任务勾选，提交全部改动（不 push）；
+ *   3. push —— 仅当用户确认后，把已审查通过的提交推到远端；
+ *   4. status / push-args —— 给 skill 与推送阶段读取运行状态。
+ *
+ * 约定：所有命令只把机器可读 JSON 写到 stdout；失败也输出 `{ ok: false, error }`。
+ * 本文件不涉及模型调用；模型路由与阶段编排在 workflow.js / push-workflow.js 中。
+ */
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  renameSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+/** 当前 skill 的资源根目录（用户级 `~/.dsh/skills/openspec-delivery`）。 */
+export const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
+/** 本 CLI 的绝对路径；会写进工作流参数，供子 agent 原样调用。 */
+export const CLI_PATH = path.join(SKILL_DIR, 'cli.mjs');
+/** 默认配置路径。 */
+export const CONFIG_PATH = path.join(SKILL_DIR, 'config.json');
+
+/** 合法的 OpenSpec change id：小写字母、数字与连字符，首尾不能是连字符。 */
+const CHANGE_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/;
+/** Conventional Commit 的单行 subject（本仓库强制单行，禁止正文与归因行）。 */
+const COMMIT_SUBJECT_RE = /^(feat|fix|refactor|docs|test|chore|perf|ci)(\([a-z0-9][a-z0-9._/-]*\))?: \S/;
+
+/** 不依赖进程 cwd 的默认状态目录。 */
+function defaultStateDir() {
+  const home = process.env.DSH_HOME && process.env.DSH_HOME.trim()
+    ? process.env.DSH_HOME.trim()
+    : path.join(os.homedir(), '.dsh');
+  return path.join(path.resolve(home), 'storages', 'openspec-delivery');
+}
+
+/**
+ * 带错误码的 CLI 异常。
+ */
+export class CliError extends Error {
+  constructor(code, message, details) {
+    super(message);
+    this.name = 'CliError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+/** 校验 change id；不合法时抛 CliError。 */
+export function validateChangeId(changeId) {
+  if (typeof changeId !== 'string' || !CHANGE_ID_RE.test(changeId)) {
+    throw new CliError(
+      'INVALID_CHANGE_ID',
+      'changeId 必须为小写 kebab-case（字母/数字/连字符，2-60 字符，首尾不能是连字符），例如 add-user-auth。',
+    );
+  }
+  return changeId;
+}
+
+/**
+ * 校验单行 commit subject。
+ * 本仓库的记忆规则要求只写单行、不加正文或 Co-Authored-By；同时避免容易破坏 shell 引号的字符。
+ */
+export function validateCommitSubject(subject) {
+  if (typeof subject !== 'string') {
+    throw new CliError('INVALID_COMMIT_SUBJECT', 'commit subject 必须是字符串。');
+  }
+  const value = subject.trim();
+  if (value === '') throw new CliError('INVALID_COMMIT_SUBJECT', 'commit subject 不能为空。');
+  if (/[\r\n]/.test(value)) throw new CliError('INVALID_COMMIT_SUBJECT', 'commit subject 只能有单行，不能包含换行。');
+  if (value.length > 120) throw new CliError('INVALID_COMMIT_SUBJECT', 'commit subject 不能超过 120 个字符。');
+  if (!COMMIT_SUBJECT_RE.test(value)) {
+    throw new CliError(
+      'INVALID_COMMIT_SUBJECT',
+      'commit subject 必须是 Conventional Commit 中文一行，例如 `feat: 支持角色管理`。',
+    );
+  }
+  if (/["`$]/.test(value)) {
+    throw new CliError('INVALID_COMMIT_SUBJECT', 'commit subject 不能包含双引号、反引号或美元符号，以免 shell 转义失败。');
+  }
+  return value;
+}
+
+/** 归一化文件配置或 Host 插件直接传入的运行时配置。 */
+function normalizeConfig(parsed, configPath) {
+  const input = parsed && typeof parsed === 'object' ? parsed : {};
+  const models = input.models && typeof input.models === 'object' ? input.models : {};
+  const normalizedModels = {};
+  for (const role of ['planner', 'developer', 'reviewer']) {
+    const route = models[role];
+    if (!route || typeof route.provider !== 'string' || route.provider.trim() === ''
+      || typeof route.model !== 'string' || route.model.trim() === '') {
+      throw new CliError('CONFIG_INVALID', `models.${role} 必须同时配置非空的 provider 与 model。`);
+    }
+    normalizedModels[role] = { provider: route.provider.trim(), model: route.model.trim() };
+  }
+  const git = input.git && typeof input.git === 'object' && input.git !== null ? input.git : {};
+  const maxReviewRounds = input.maxReviewRounds === undefined ? 2 : input.maxReviewRounds;
+  if (!Number.isInteger(maxReviewRounds) || maxReviewRounds < 0 || maxReviewRounds > 5) {
+    throw new CliError('CONFIG_INVALID', 'maxReviewRounds 必须是 0-5 的整数（默认 2，即最多返工 2 次）。');
+  }
+  return {
+    configPath: configPath ?? null,
+    stateDir: typeof input.stateDir === 'string' ? input.stateDir.trim() : '',
+    models: normalizedModels,
+    git: {
+      remote: typeof git.remote === 'string' && git.remote.trim() ? git.remote.trim() : 'origin',
+      baseBranch: typeof git.baseBranch === 'string' ? git.baseBranch.trim() : '',
+      branchPrefix: typeof git.branchPrefix === 'string' ? git.branchPrefix : 'feat/',
+      worktreeRoot: typeof git.worktreeRoot === 'string' ? git.worktreeRoot.trim() : '',
+    },
+    maxReviewRounds,
+    linkNodeModules: input.linkNodeModules !== false,
+  };
+}
+
+/** 读取并校验 config.json；Host 插件也可以传入等价的内存配置。 */
+export function readConfig(configPath = CONFIG_PATH) {
+  if (configPath && typeof configPath === 'object') return normalizeConfig(configPath, null);
+  let raw;
+  try {
+    raw = readFileSync(configPath, 'utf8');
+  } catch (error) {
+    throw new CliError('CONFIG_READ_FAILED', `无法读取配置文件：${configPath}（${error.message}）`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (error) {
+    throw new CliError('CONFIG_INVALID', `配置文件不是合法 JSON：${configPath}（${error.message}）`);
+  }
+  return normalizeConfig(parsed, configPath);
+}
+
+/** 解析命令行：`--key value` / `--key=value`；`--confirmed` 与 `--help` 是无值布尔量。 */
+export function parseCliArgs(argv) {
+  const options = {};
+  let command = null;
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (!token.startsWith('-')) {
+      if (command === null) command = token;
+      else throw new CliError('UNEXPECTED_ARGUMENT', `多余的参数：${token}`);
+      continue;
+    }
+    if (token === '--help' || token === '-h') {
+      options.help = true;
+      continue;
+    }
+    if (token === '--confirmed') {
+      options.confirmed = true;
+      continue;
+    }
+    if (token === '--no-link-node-modules') {
+      options.linkNodeModules = false;
+      continue;
+    }
+    if (!token.startsWith('--')) {
+      throw new CliError('UNKNOWN_OPTION', `未知参数：${token}`);
+    }
+    const eq = token.indexOf('=');
+    if (eq >= 0) {
+      options[token.slice(2, eq)] = token.slice(eq + 1);
+    } else {
+      const key = token.slice(2);
+      if (index + 1 >= argv.length) throw new CliError('MISSING_OPTION_VALUE', `参数 --${key} 缺少值。`);
+      options[key] = argv[index + 1];
+      index += 1;
+    }
+  }
+  return { command, options };
+}
+
+const trimForError = (value, max = 3000) => String(value || '').trim().slice(-max);
+
+/**
+ * 执行 git 命令（不经过 shell，避免 Windows 引号问题）。
+ * @param {string} cwd git 命令的工作目录
+ * @param {string[]} args git 参数
+ * @param {{allowFailure?: boolean, timeout?: number}} [opts]
+ */
+export function runGit(cwd, args, opts = {}) {
+  const result = spawnSync('git', args, {
+    cwd,
+    encoding: 'utf8',
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    timeout: opts.timeout ?? 180000,
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+  });
+  if (result.error) {
+    throw new CliError('GIT_EXECUTION_FAILED', `无法执行 git：${result.error.message}`);
+  }
+  const stdout = result.stdout || '';
+  const stderr = result.stderr || '';
+  if (result.status !== 0 && !opts.allowFailure) {
+    throw new CliError(
+      'GIT_FAILED',
+      `git ${args.join(' ')} 执行失败（exit ${result.status}）：${trimForError(stderr || stdout)}`,
+      { args, status: result.status, stderr: trimForError(stderr), stdout: trimForError(stdout) },
+    );
+  }
+  return { status: result.status ?? 1, stdout, stderr };
+}
+
+/** 找到并返回主仓库真实根目录。 */
+export function resolveRepoRoot(repoArg) {
+  const start = repoArg ? path.resolve(repoArg) : process.cwd();
+  if (!existsSync(start)) throw new CliError('REPO_NOT_FOUND', `仓库目录不存在：${start}`);
+  const result = runGit(start, ['rev-parse', '--show-toplevel'], { allowFailure: true });
+  if (result.status !== 0) throw new CliError('NOT_A_GIT_REPO', `不是 Git 仓库：${start}`);
+  const root = result.stdout.trim();
+  try {
+    return realpathSync.native(root);
+  } catch {
+    return path.resolve(root);
+  }
+}
+
+/** 从 DSH_HOME 推导状态目录；允许命令行显式覆盖。 */
+export function resolveStateRoot(options, config) {
+  if (options['state-dir']) return path.resolve(options['state-dir']);
+  return config.stateDir ? path.resolve(config.stateDir) : defaultStateDir();
+}
+
+/** 运行状态的路径。 */
+export function statePath(stateRoot, changeId) {
+  validateChangeId(changeId);
+  return path.join(stateRoot, 'runs', `${changeId}.json`);
+}
+
+/** 读取运行状态。 */
+export function loadState(stateRoot, changeId) {
+  const file = statePath(stateRoot, changeId);
+  if (!existsSync(file)) {
+    throw new CliError('STATE_NOT_FOUND', `没有找到 ${changeId} 的运行状态（${file}）。请先执行 prepare。`);
+  }
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch (error) {
+    throw new CliError('STATE_CORRUPT', `运行状态文件损坏：${file}（${error.message}）`);
+  }
+}
+
+/** 原子写入运行状态。 */
+export function saveState(stateRoot, state) {
+  const file = statePath(stateRoot, state.changeId);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  writeFileSync(temp, JSON.stringify(state, null, 2) + '\n', 'utf8');
+  renameSync(temp, file);
+  return file;
+}
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function localToday() {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+function stampForRunId() {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+}
+
+/** 确保路径目录存在。 */
+function ensureDir(dir) {
+  mkdirSync(dir, { recursive: true });
+}
+
+/** 递归列出文件（最多用于小型产物目录，例如 specs/）。 */
+function listFilesRecursive(root, depth = 0) {
+  if (depth > 6 || !existsSync(root)) return [];
+  const out = [];
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    const full = path.join(root, entry.name);
+    if (entry.isDirectory()) out.push(...listFilesRecursive(full, depth + 1));
+    else if (entry.isFile()) out.push(full);
+  }
+  return out;
+}
+
+/** 统计 tasks.md 的勾选状态。 */
+function taskCounts(tasksFile) {
+  const text = readFileSync(tasksFile, 'utf8');
+  const checked = (text.match(/^\s*-\s*\[[xX]\]/gm) || []).length;
+  const unchecked = (text.match(/^\s*-\s*\[ \]/gm) || []).length;
+  return { checked, unchecked };
+}
+
+/** 主仓库 node_modules 在工作树内按相同相对路径建目录符号链接，避免重复安装。 */
+function linkNodeModules(repoRoot, worktreePath) {
+  const candidates = [];
+  const walk = (dir, depth) => {
+    if (depth > 4) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    if (entries.some((entry) => entry.name === 'node_modules' && entry.isDirectory())) {
+      candidates.push(path.relative(repoRoot, dir));
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (['.git', 'node_modules', 'target', 'dist', 'build', '.idea', '.vscode'].includes(entry.name)) continue;
+      walk(path.join(dir, entry.name), depth + 1);
+    }
+  };
+  walk(repoRoot, 0);
+  const linked = [];
+  for (const rel of candidates) {
+    const source = path.join(repoRoot, rel, 'node_modules');
+    const target = path.join(worktreePath, rel, 'node_modules');
+    if (!existsSync(source) || existsSync(target)) continue;
+    ensureDir(path.dirname(target));
+    try {
+      // 用目录 symlink，而不是 Windows junction：实测 `git worktree remove --force`
+      // 只删除 symlink 本身，不会递归删除主仓库的 node_modules。创建失败（如无符号链接权限）
+      // 时直接跳过，不降级为 junction，避免清理 worktree 时误删主仓库依赖。
+      symlinkSync(source, target, 'dir');
+      linked.push(path.join(rel, 'node_modules').replaceAll('\\', '/'));
+    } catch {
+      // 依赖链接只是提速手段，失败不阻断 prepare；开发 agent 可自行安装依赖。
+    }
+  }
+  return linked;
+}
+
+/** 读取 requirement：--requirement 或 --requirement-file。 */
+function readRequirement(options) {
+  if (typeof options.requirement === 'string' && options.requirement.trim() !== '') return options.requirement.trim();
+  if (typeof options['requirement-file'] === 'string' && options['requirement-file'].trim() !== '') {
+    const file = path.resolve(options['requirement-file']);
+    try {
+      const text = readFileSync(file, 'utf8');
+      if (text.trim() === '') throw new Error('文件为空');
+      return text.trim();
+    } catch (error) {
+      throw new CliError('REQUIREMENT_READ_FAILED', `无法读取需求文件：${file}（${error.message}）`);
+    }
+  }
+  throw new CliError('MISSING_REQUIREMENT', '必须通过 --requirement 或 --requirement-file 提供本次需求原文。');
+}
+
+/**
+ * prepare：建独立 worktree 与新分支，写入运行状态。
+ * @param {Record<string, string|boolean|undefined>} options CLI options
+ */
+export function prepareRun(options, runtimeConfig) {
+  const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
+  const stateRoot = resolveStateRoot(options, config);
+  const changeId = validateChangeId(String(options.change || '').trim());
+  const requirement = readRequirement(options);
+  const repoRoot = resolveRepoRoot(options.repo);
+  const stateFile = statePath(stateRoot, changeId);
+  if (existsSync(stateFile)) {
+    throw new CliError('STATE_EXISTS', `已存在 ${changeId} 的运行状态：${stateFile}。请换一个 changeId，或先处理已有运行。`);
+  }
+
+  const head = runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
+  const currentBranch = head === 'HEAD' ? '' : head;
+  const requestedBase = options.base ? String(options.base).trim() : (config.git.baseBranch || currentBranch);
+  const baseLabel = requestedBase || 'HEAD';
+  const baseSha = runGit(repoRoot, ['rev-parse', '--verify', `${baseLabel}^{commit}`]).stdout.trim();
+
+  const branchPrefix = config.git.branchPrefix;
+  const branch = options.branch ? String(options.branch).trim() : `${branchPrefix}${changeId}`;
+  const refCheck = runGit(repoRoot, ['check-ref-format', '--branch', branch], { allowFailure: true });
+  if (refCheck.status !== 0) throw new CliError('INVALID_BRANCH', `分支名不合法：${branch}`);
+
+  const exists = runGit(repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`], { allowFailure: true });
+  if (exists.status === 0) throw new CliError('BRANCH_EXISTS', `分支已存在：${branch}`);
+  const changeExists = runGit(repoRoot, ['cat-file', '-e', `${baseSha}:openspec/changes/${changeId}`], { allowFailure: true });
+  if (changeExists.status === 0) throw new CliError('CHANGE_EXISTS', `基准提交中已存在 openspec/changes/${changeId}，请换一个 changeId。`);
+  const openspecExists = runGit(repoRoot, ['cat-file', '-e', `${baseSha}:openspec`], { allowFailure: true });
+  if (openspecExists.status !== 0) {
+    throw new CliError('OPENSPEC_NOT_INITIALIZED', '基准提交里没有 openspec/ 目录，请先在仓库初始化 OpenSpec。');
+  }
+  const remote = options.remote ? String(options.remote).trim() : config.git.remote;
+  const remoteCheck = runGit(repoRoot, ['remote', 'get-url', remote], { allowFailure: true });
+  if (remoteCheck.status !== 0) {
+    throw new CliError('REMOTE_NOT_FOUND', `未找到 Git 远端 ${remote}；可以在 config.json 的 git.remote 中修改。`);
+  }
+
+  const repoKey = `${path.basename(repoRoot).replace(/[^a-zA-Z0-9._-]/g, '-')}-${createHash('sha1').update(repoRoot.toLowerCase()).digest('hex').slice(0, 8)}`;
+  let worktreePath;
+  if (options.worktree) {
+    worktreePath = path.resolve(String(options.worktree));
+  } else if (config.git.worktreeRoot) {
+    worktreePath = path.resolve(config.git.worktreeRoot, changeId);
+  } else {
+    // 与 --state-dir / 配置的 stateDir 保持一致，便于隔离测试与迁移。
+    worktreePath = path.join(stateRoot, 'worktrees', repoKey, changeId);
+  }
+  if (existsSync(worktreePath)) {
+    throw new CliError('WORKTREE_EXISTS', `worktree 路径已存在：${worktreePath}。请清理后重试，或换一个 changeId。`);
+  }
+
+  ensureDir(path.dirname(worktreePath));
+  runGit(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, baseSha]);
+
+  let linkedNodeModules = [];
+  const shouldLink = options.linkNodeModules !== false && config.linkNodeModules;
+  if (shouldLink) linkedNodeModules = linkNodeModules(repoRoot, worktreePath);
+
+  const createdAt = nowIso();
+  const today = localToday();
+  const runId = `${changeId}-${stampForRunId()}`;
+  const workflowArgs = {
+    runId,
+    changeId,
+    requirement,
+    today,
+    repoRoot,
+    worktreePath,
+    branch,
+    baseBranch: baseLabel,
+    baseSha,
+    remote,
+    models: config.models,
+    maxReviewRounds: config.maxReviewRounds,
+    cliPath: CLI_PATH,
+    skillDir: SKILL_DIR,
+    stateDir: stateRoot,
+    configPath: config.configPath,
+    linkedNodeModules,
+  };
+  const state = {
+    ...workflowArgs,
+    status: 'prepared',
+    createdAt,
+    updatedAt: createdAt,
+    linkedNodeModules,
+  };
+  saveState(stateRoot, state);
+  return {
+    ok: true,
+    changeId,
+    runId,
+    stateFile,
+    worktreePath,
+    branch,
+    baseBranch: baseLabel,
+    baseSha,
+    remote,
+    linkedNodeModules,
+    workflowArgs,
+  };
+}
+
+/** 读取并核对 worktree 的 HEAD 与状态。 */
+function assertWorktreeState(state, expectedStatuses) {
+  if (!expectedStatuses.includes(state.status)) {
+    throw new CliError('INVALID_STATE', `当前状态为 ${state.status}，不能执行该操作（期望：${expectedStatuses.join('/')}）。`);
+  }
+  if (!existsSync(state.worktreePath)) throw new CliError('WORKTREE_MISSING', `worktree 不存在：${state.worktreePath}`);
+  const branchNow = runGit(state.worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
+  if (branchNow !== state.branch) {
+    throw new CliError('WRONG_BRANCH', `worktree 当前分支是 ${branchNow}，不是记录的 ${state.branch}。`);
+  }
+  const status = runGit(state.worktreePath, ['status', '--porcelain=v1']).stdout.trim();
+  return { dirty: status !== '', statusText: status };
+}
+
+/** 列出未跟踪/已修改文件（用于返回给模型读，不依赖对中文的引号转义）。 */
+function porcelainSummary(worktreePath) {
+  const result = runGit(worktreePath, ['status', '--porcelain=v1'], { allowFailure: true });
+  return result.stdout.split(/\r?\n/).filter(Boolean);
+}
+
+/** 检查 OpenSpec 产物是否为可交付形态；返回统计信息。 */
+function inspectArtifacts(state) {
+  const changeDir = path.join(state.worktreePath, 'openspec', 'changes', state.changeId);
+  const required = ['proposal.md', 'design.md', 'tasks.md', '.openspec.yaml'];
+  const missing = required.filter((name) => !existsSync(path.join(changeDir, name)));
+  if (missing.length > 0) {
+    throw new CliError('ARTIFACTS_INCOMPLETE', `OpenSpec 产物缺少：${missing.join('、')}（目录：${changeDir}）`);
+  }
+  const specFiles = listFilesRecursive(path.join(changeDir, 'specs')).filter((file) => file.endsWith('spec.md'));
+  if (specFiles.length === 0) {
+    throw new CliError('ARTIFACTS_INCOMPLETE', `OpenSpec 产物缺少 specs/<capability>/spec.md（目录：${changeDir}）`);
+  }
+  const tasks = taskCounts(path.join(changeDir, 'tasks.md'));
+  if (tasks.checked + tasks.unchecked === 0) {
+    throw new CliError('TASKS_EMPTY', 'tasks.md 里没有任务复选框（应为 `- [ ] ...`），无法进入提交阶段。');
+  }
+  return {
+    changeDir,
+    specFiles: specFiles.map((file) => path.relative(state.worktreePath, file).replaceAll('\\', '/')),
+    tasks,
+  };
+}
+
+/**
+ * finalize：校验产物与任务勾选，提交工作树内全部改动；绝不 push。
+ * @param {Record<string, string|boolean|undefined>} options
+ */
+export function finalizeRun(options, runtimeConfig) {
+  const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
+  const stateRoot = resolveStateRoot(options, config);
+  const changeId = validateChangeId(String(options.change || '').trim());
+  const state = loadState(stateRoot, changeId);
+  const { dirty } = assertWorktreeState(state, ['prepared', 'committed', 'pushed']);
+
+  if (state.status === 'committed' || state.status === 'pushed') {
+    const head = runGit(state.worktreePath, ['rev-parse', 'HEAD']).stdout.trim();
+    if (head !== state.commitHash) {
+      throw new CliError('HEAD_MISMATCH', `worktree HEAD ${head} 与记录的提交 ${state.commitHash} 不一致。`);
+    }
+    if (dirty) throw new CliError('WORKTREE_DIRTY', '已提交后工作树又有未提交改动；请人工检查后再操作。');
+    return {
+      ok: true,
+      alreadyCommitted: true,
+      changeId,
+      branch: state.branch,
+      commitHash: state.commitHash,
+      commitSubject: state.commitSubject,
+      filesChanged: state.filesChanged || [],
+      worktreePath: state.worktreePath,
+      next: '已提交；确认后执行 push。',
+    };
+  }
+
+  const artifacts = inspectArtifacts(state);
+  if (artifacts.tasks.unchecked > 0) {
+    throw new CliError(
+      'UNCHECKED_TASKS',
+      `tasks.md 还有 ${artifacts.tasks.unchecked} 个未勾选任务（已勾选 ${artifacts.tasks.checked} 个）。请先完成并勾选，或在得到用户确认后再提交。`,
+      { tasks: artifacts.tasks, tasksPath: 'openspec/changes/' + changeId + '/tasks.md' },
+    );
+  }
+  if (!dirty) throw new CliError('EMPTY_CHANGE', '工作树没有任何改动，无法提交。');
+  const changedBeforeStage = porcelainSummary(state.worktreePath);
+
+  runGit(state.worktreePath, ['add', '-A']);
+  const staged = runGit(state.worktreePath, ['diff', '--cached', '--name-only', '-z']).stdout
+    .split('\0').filter(Boolean).map((file) => file.replaceAll('\\', '/'));
+  if (staged.length === 0) throw new CliError('EMPTY_CHANGE', '暂存区为空，无法提交。');
+
+  const fallbackSubject = `feat: 实现 ${changeId}`;
+  const subject = validateCommitSubject(options['commit-subject'] ? String(options['commit-subject']) : fallbackSubject);
+  runGit(state.worktreePath, ['commit', '-m', subject], { timeout: 300000 });
+  const commitHash = runGit(state.worktreePath, ['rev-parse', 'HEAD']).stdout.trim();
+  const afterCommit = assertWorktreeState(state, ['prepared']);
+  if (afterCommit.dirty) {
+    // 提交成功但工作区还有剩余改动：记录下事实，不把它算成干净的提交。
+    state.status = 'committed';
+    state.commitHash = commitHash;
+    state.commitSubject = subject;
+    state.committedAt = nowIso();
+    state.filesChanged = staged;
+    state.postCommitDirty = true;
+    state.updatedAt = nowIso();
+    saveState(stateRoot, state);
+    throw new CliError(
+      'POST_COMMIT_DIRTY',
+      `提交 ${commitHash} 已创建，但提交后工作树仍有改动：${afterCommit.statusText.split(/\r?\n/).join('；')}。未 push，请人工检查。`,
+    );
+  }
+
+  state.status = 'committed';
+  state.commitHash = commitHash;
+  state.commitSubject = subject;
+  state.committedAt = nowIso();
+  state.filesChanged = staged;
+  state.tasks = artifacts.tasks;
+  state.artifactSummary = { specFiles: artifacts.specFiles };
+  state.updatedAt = nowIso();
+  saveState(stateRoot, state);
+  return {
+    ok: true,
+    changeId,
+    runId: state.runId,
+    branch: state.branch,
+    commitHash,
+    commitSubject: subject,
+    filesChanged: staged,
+    tasks: artifacts.tasks,
+    specFiles: artifacts.specFiles,
+    worktreePath: state.worktreePath,
+    baseSha: state.baseSha,
+    changedBeforeStage,
+    pushed: false,
+    next: '已提交到功能分支；请询问用户是否推送。',
+  };
+}
+
+/**
+ * push：必须在用户明确确认后调用；把已提交的功能分支推到远端。
+ * @param {Record<string, string|boolean|undefined>} options
+ */
+export function pushRun(options, runtimeConfig) {
+  const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
+  const stateRoot = resolveStateRoot(options, config);
+  const changeId = validateChangeId(String(options.change || '').trim());
+  if (options.confirmed !== true) {
+    throw new CliError('CONFIRMATION_REQUIRED', '推送需要用户确认：请先询问用户，确认后再显式传 --confirmed。');
+  }
+  const state = loadState(stateRoot, changeId);
+  const { dirty } = assertWorktreeState(state, ['committed', 'pushed']);
+  const head = runGit(state.worktreePath, ['rev-parse', 'HEAD']).stdout.trim();
+  if (!state.commitHash || head !== state.commitHash) {
+    throw new CliError('HEAD_MISMATCH', `worktree HEAD ${head} 与记录的提交 ${state.commitHash || '(无)'} 不一致，拒绝推送。`);
+  }
+  if (dirty) throw new CliError('WORKTREE_DIRTY', '工作树有未提交改动，拒绝推送。');
+  if (state.status === 'pushed') {
+    return {
+      ok: true,
+      alreadyPushed: true,
+      changeId,
+      branch: state.branch,
+      commitHash: state.commitHash,
+      remote: state.remote,
+      worktreePath: state.worktreePath,
+    };
+  }
+  const remoteCheck = runGit(state.worktreePath, ['remote', 'get-url', state.remote], { allowFailure: true });
+  if (remoteCheck.status !== 0) throw new CliError('REMOTE_NOT_FOUND', `未找到远端 ${state.remote}，无法推送。`);
+  const pushed = runGit(state.worktreePath, ['push', '-u', state.remote, state.branch], {
+    allowFailure: true,
+    timeout: 300000,
+  });
+  if (pushed.status !== 0) {
+    throw new CliError(
+      'PUSH_FAILED',
+      `git push 失败（exit ${pushed.status}）：${trimForError(pushed.stderr || pushed.stdout)}`,
+      { stderr: trimForError(pushed.stderr), stdout: trimForError(pushed.stdout) },
+    );
+  }
+  state.status = 'pushed';
+  state.pushedAt = nowIso();
+  state.updatedAt = nowIso();
+  state.pushOutput = trimForError(pushed.stderr || pushed.stdout, 2000);
+  saveState(stateRoot, state);
+  return {
+    ok: true,
+    changeId,
+    branch: state.branch,
+    commitHash: state.commitHash,
+    remote: state.remote,
+    remoteUrl: runGit(state.worktreePath, ['remote', 'get-url', state.remote], { allowFailure: true }).stdout.trim(),
+    pushed: true,
+    worktreePath: state.worktreePath,
+    summary: '功能分支已推送；未合并到基准分支，也未删除 worktree。',
+  };
+}
+
+/** 只读查看运行状态。 */
+export function statusRun(options, runtimeConfig) {
+  const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
+  const stateRoot = resolveStateRoot(options, config);
+  const changeId = validateChangeId(String(options.change || '').trim());
+  const state = loadState(stateRoot, changeId);
+  const result = { ok: true, ...state };
+  delete result.requirement;
+  result.requirementPreview = typeof state.requirement === 'string' ? state.requirement.slice(0, 180) : '';
+  if (existsSync(state.worktreePath)) {
+    const head = runGit(state.worktreePath, ['rev-parse', 'HEAD'], { allowFailure: true });
+    result.currentHead = head.status === 0 ? head.stdout.trim() : null;
+    result.dirty = runGit(state.worktreePath, ['status', '--porcelain=v1'], { allowFailure: true }).stdout.trim() !== '';
+    const tasksFile = path.join(state.worktreePath, 'openspec', 'changes', state.changeId, 'tasks.md');
+    if (existsSync(tasksFile)) result.liveTasks = taskCounts(tasksFile);
+  }
+  return result;
+}
+
+/** 生成推送阶段 workflow 的参数（仍不会自己 push；push 由 push-workflow 的 agent 在用户确认后执行）。 */
+export function pushArgsRun(options, runtimeConfig) {
+  const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
+  const stateRoot = resolveStateRoot(options, config);
+  const changeId = validateChangeId(String(options.change || '').trim());
+  const state = loadState(stateRoot, changeId);
+  if (state.status === 'pushed') {
+    throw new CliError('ALREADY_PUSHED', `${changeId} 的分支已经推送过：${state.branch}`);
+  }
+  if (state.status !== 'committed') {
+    throw new CliError('NOT_COMMITTED', `当前状态为 ${state.status}，只有已提交且等待推送的变更才能生成 push 参数。`);
+  }
+  if (!state.commitHash) throw new CliError('STATE_CORRUPT', '运行状态缺少 commitHash。');
+  const operator = config.models.developer;
+  return {
+    ok: true,
+    changeId,
+    workflowArgs: {
+      action: 'push',
+      runId: state.runId,
+      changeId,
+      worktreePath: state.worktreePath,
+      branch: state.branch,
+      remote: state.remote,
+      commitHash: state.commitHash,
+      commitSubject: state.commitSubject,
+      cliPath: CLI_PATH,
+      skillDir: SKILL_DIR,
+      stateDir: stateRoot,
+      configPath: config.configPath,
+      operator,
+    },
+  };
+}
+
+const HELP_TEXT = `OpenSpec 交付流水线 CLI
+
+用法：
+  node cli.mjs prepare --change <id> --requirement-file <file> [--base <branch>] [--repo <path>] [--worktree <path>]
+  node cli.mjs finalize --change <id> --commit-subject "<feat: 中文一行>"
+  node cli.mjs status --change <id>
+  node cli.mjs push-args --change <id>
+  node cli.mjs push --change <id> --confirmed
+
+说明：
+  - prepare 创建独立 git worktree 与新分支，写入运行状态；不会改动主工作区。
+  - finalize 会先检查 OpenSpec 产物与 tasks.md 全部已勾选，再 commit；不会 push。
+  - push 必须显式 --confirmed；只有用户在对话里确认后才能执行。
+  - 输出统一为 JSON；失败时 ok=false 且有 error.code / error.message。
+  - 可用 --state-dir 覆盖状态目录，--config 覆盖配置。
+`;
+
+/** CLI 入口：执行命令并返回进程退出码。 */
+export function runCli(argv) {
+  let parsed;
+  try {
+    parsed = parseCliArgs(argv);
+    if (parsed.options.help || !parsed.command) {
+      process.stdout.write(HELP_TEXT);
+      return 0;
+    }
+    let result;
+    switch (parsed.command) {
+      case 'prepare':
+        result = prepareRun(parsed.options);
+        break;
+      case 'finalize':
+        result = finalizeRun(parsed.options);
+        break;
+      case 'push':
+        result = pushRun(parsed.options);
+        break;
+      case 'status':
+        result = statusRun(parsed.options);
+        break;
+      case 'push-args':
+        result = pushArgsRun(parsed.options);
+        break;
+      default:
+        throw new CliError('UNKNOWN_COMMAND', `未知命令：${parsed.command}。可用命令：prepare / finalize / push / status / push-args。`);
+    }
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    return 0;
+  } catch (error) {
+    const known = error instanceof CliError;
+    const payload = {
+      ok: false,
+      error: {
+        code: known ? error.code : 'UNEXPECTED_ERROR',
+        message: error && error.message ? error.message : String(error),
+      },
+    };
+    if (known && error.details !== undefined) payload.error.details = error.details;
+    process.stdout.write(JSON.stringify(payload, null, 2) + '\n');
+    return 1;
+  }
+}
