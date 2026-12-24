@@ -7,7 +7,7 @@
 - [x] GitHub 仓库已创建并公开：<https://github.com/cf1875/openspec-delivery>
 - [x] SHA-256 Git 仓库已初始化；`main` 已推送
 - [x] `v0.1.0` tag 已推送（初版，未含设置页面）
-- [ ] `v0.2.0` tag 已推送（包含插件自有设置页面）
+- [x] `v0.2.0` tag 已推送（包含插件自有设置页面）
 - [x] 插件已从 `E:\MyRepository\dsh-openspec-delivery` 安装到当前 DSH profile
 - [x] `npm pack --dry-run` 已通过
 - [ ] npm 包已发布
