@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0
+
+- 将 planner、developer、reviewer 的 provider/model 配置改为基于 DSH `llm-pi-ai` 配置目录的下拉选择；
+- 修复模型目录 namespace，确保页面显示当前 DSH profile 中真实配置的 provider 和 model；
+- 保留未出现在目录中的现有配置值，避免历史配置丢失。
+
 ## 0.2.0
 
 - 增加插件自有的 DSH Settings 页面；

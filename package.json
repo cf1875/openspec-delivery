@@ -1,6 +1,6 @@
 {
   "name": "dsh-openspec-delivery",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Configurable OpenSpec plan, development, independent review and Git delivery workflow for DeepSeek Harness.",
   "private": false,
   "author": {
