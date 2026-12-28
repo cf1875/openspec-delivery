@@ -1,48 +1,50 @@
 # OpenSpec 交付流水线（openspec-delivery）
 
-把一个大需求变成一段**经独立审查、已提交到功能分支**的代码，并在每个阶段结束时复用可选的 Windows 通知。
+把一个大需求变成一段**经独立审查、已提交到功能分支**的代码，并在每个阶段结束时复用可选的桌面通知。
 
-> 方案（一个模型）→ 实现（另一个模型）→ 独立 Code Review（第三个模型，可返工）→ 提交到独立分支 → **你确认后**再推送。
+> 方案（planner）→ 实现（developer）→ 独立 Code Review（reviewer，可返工）→ 提交到独立分支 → **你确认后**再推送。
 
 ## 运行形态
 
-这套流程既可以作为**用户级（全局）DSH skill + DSH 原生 workflow 脚本 + 本地 Node CLI**运行，也可以作为 `dsh-openspec-delivery` 插件内置 skill 运行。插件模式把三阶段模型放进 DSH Config，并提供确定性 CLI 的 Host 工具入口；Git 门禁和 workflow 脚本仍然复用本目录实现：
+本目录既是 `dsh-openspec-delivery` 插件内置的 skill 资源，也可作为用户级 skill 手工使用。0.5.0 起**不再依赖 DSH 原生 `workflow` 工具**（DSH `0.3.0-rc.3` 已移除该工具及执行引擎），阶段编排由插件 Host 端自己实现：
 
 | 组成 | 作用 |
 |---|---|
 | `SKILL.md` | `/openspec-delivery` 的入口，告诉 assistant 怎样一步步调用 |
-| `workflow.js` | 交给 DSH 原生 `workflow` 工具编排的脚本正文：planner → developer → reviewer（可返工）→ release |
-| `push-workflow.js` | 你确认推送后的收尾 workflow：只做推送与通知 |
-| `cli.mjs` / `lib.mjs` | 确定性的 Git 与门禁：建 worktree/分支、校验 OpenSpec 产物、提交、确认后推送 |
-| `config.json` | 三阶段模型与 Git 偏好 |
-| `tests/` | 不调用模型的编排测试 + 临时 git 仓库的 CLI 集成测试 |
-| `dsh-pharos`（现成插件） | 订阅原生 `workflow/phase`，发 Windows 原生 Toast；本流程不复制通知实现 |
+| `prompts.mjs` | planner / developer / reviewer 的阶段提示词与 JSON 返回协议 |
+| `engine.mjs` | 插件自有阶段状态机：planner → developer → reviewer（可返工）→ 确定性提交 |
+| `runner.mjs` | 把引擎的 `spawnAgent` 接到 DSH `ctx.subagents.startActivation()`，按阶段传 provider/model |
+| `notify.mjs` | 广播 `dsh-pharos` 订阅的 `workflow/phase` 阶段事件（不实现 Toast/Webhook） |
+| `cli.mjs` / `lib.mjs` | 确定性的 Git 与门禁：建 worktree/分支、校验 OpenSpec 产物、提交、确认后推送、状态读写 |
+| `config.json` | 独立 skill 模式的三阶段模型与 Git 偏好（插件模式下以 Host Config 为准） |
+| `tests/` | 不调用模型的编排/适配器测试 + 临时 git 仓库的 CLI 集成测试 |
+| `dsh-pharos`（现成插件） | 订阅 `workflow/phase` 发 Windows 原生 Toast；本流程不复制通知实现 |
 
-没有自建进程、没有自建 UI；`workflow` 工具本身不持久化脚本，所以由 skill 负责读脚本并原样传给 `workflow`。插件模式下 Host 工具只负责读取 Config、准备 worktree、执行确定性 Git 门禁，不替代原生 workflow 的阶段编排。
+插件模式下，`openspec_delivery_prepare` / `openspec_delivery_run` 在 Host 端完成全部编排；主会话只需要发起 `run`、读取结果并向用户确认推送。没有插件时仍可以用 `cli.mjs` 做确定性的 `prepare` / `finalize` / `push`，但阶段编排（调用模型）只在插件内提供。
 
 ## 安装位置（全局，不在任何仓库内）
 
-- Skill 本体：`%USERPROFILE%\.dsh\skills\openspec-delivery\`（本机 `C:\Users\Administrator\.dsh\skills\openspec-delivery`，下称 `<skillDir>`）。
-- DSH 会自动发现用户级 skill；**所有项目、新模块都能直接用 `/openspec-delivery`**，不需要在业务仓库里放 `.dsh/`，也不会出现在 `git status` 里，更不会被提交。
+- 插件内置 skill：随 `dsh-openspec-delivery` 包安装，资源基准目录由 `<skill_resources>` 提供。
+- 独立 skill 模式：`%USERPROFILE%\.dsh\skills\openspec-delivery\`（本机 `C:\Users\Administrator\.dsh\skills\openspec-delivery`，下称 `<skillDir>`）。
 - 运行状态与 worktree 都在 `%USERPROFILE%\.dsh\storages\openspec-delivery\`，按仓库路径生成的 repoKey 分开；不会把测试状态或 worktree 写进业务仓库。
-- 要给同事用：把这一个 `openspec-delivery` 目录复制到对方的 `%USERPROFILE%\.dsh\skills\` 即可，不依赖本机仓库路径。
-- 目标仓库基准提交里需要有 `openspec/` 目录；`openspec/config.yaml` 可选（存在时 planner 会读；DataSphere 目前没有该文件也可以跑）。完全没初始化 OpenSpec 的仓库会被 `OPENSPEC_NOT_INITIALIZED` 拦住。
+- 目标仓库基准提交里需要有 `openspec/` 目录；`openspec/config.yaml` 可选（存在时 planner 会读）。完全没初始化 OpenSpec 的仓库会被 `OPENSPEC_NOT_INITIALIZED` 拦住。
 
-## 当前配置（2026-12-23）
+## 配置
 
-`config.json`：
+插件模式下在 DSH **设置 → OpenSpec 交付**（或 profile `cordis.patch.yml` 的插件 `config.models.*`）配置：
 
-| 阶段 | provider | model |
-|---|---|---|
-| 方案（planner） | `feishu` | `gpt-6-astra` |
-| 开发（developer） | `feishu` | `deepseek-flash` |
-| Code Review（reviewer） | `feishu` | `gpt-6.3-astra` |
+| 阶段 | 说明 |
+|---|---|
+| `models.planner` | 方案阶段（planner 子代理）的 `provider` / `model` |
+| `models.developer` | 开发与 review 返工阶段（developer 子代理）的 `provider` / `model` |
+| `models.reviewer` | 独立只读 Code Review（reviewer 子代理）的 `provider` / `model` |
 
-- 要换模型：直接改 `config.json` 的 `models.<role>.provider` / `model`，不用重启 DSH。
-- 原生 workflow 的 `agent()` 只支持 `provider` / `model`（以及 label、phase、schema），**不能按角色单独设 reasoning effort**；想控制思考强度只能选对应模型/供应商的默认设置。
-- 默认行为：`branchPrefix: "feat/"`、`remote: "origin"`、`baseBranch: ""`（自动取 `prepare` 时主仓库当前分支或 HEAD）、`maxReviewRounds: 2`（最多 3 轮 review，最多返工 2 次）、`linkNodeModules: true`（复用主仓库的 `node_modules`，见下文）。
+其它配置：`maxReviewRounds`（默认 2，即最多 3 轮 review）、`git.remote` / `git.baseBranch` / `git.branchPrefix` / `git.worktreeRoot`、`linkNodeModules`、`stateDir`、`subagentProvider`（默认 `spawn`）。
 
-> **模型换型记录（2026-12-23）**：原定的 `iflytek/claude-opus-5-6`（planner）在本机真实调用中先等待约 11 分钟返回 `400 invalid position for a system message`，下一步又报 `tools.0 ... Input tag 'function'`；随后改用 `iflytek/claude-fable-5-2`，planner 请求 10 分钟仍无响应，已取消。按用户确认，planner 换成 `feishu/gpt-6-astra`，developer 与 reviewer 保持 `feishu/deepseek-flash` / `feishu/gpt-6.3-astra`。换型后再做了一次完整端到端验证（见「验证」）。如果 iflytek 的 Claude 端点之后恢复，只需改回 `config.json`，不需要改流程。
+- 要换模型：在设置页保存，或直接改 Host Config；不需要重启 DSH，下一次 `openspec_delivery_run` 生效。已开始的运行不会中途切换。
+- 独立 skill 模式：改 `config.json` 的 `models.<role>.provider` / `model`。
+- 阶段子代理通过 DSH `ctx.subagents.startActivation({ provider: 'spawn', agentOptions: { provider, model } })` 启动，**不经过** `subagent` 工具的 `subagentModelSelection` 白名单；路由是否有效由 DSH LLM runtime 在启动子代理时校验，无效会以阶段 failed 报错。
+- 本轮未提供按阶段 `reasoningEffort` 配置；需要时可在后续版本扩展 `models.<role>`。
 
 ## 怎么用
 
@@ -54,14 +56,12 @@
 
 或在自然语言里说「用 openspec-delivery 按 OpenSpec 流程做这个需求」。assistant 会加载本 skill 并：
 
-1. 在 `$DSH_HOME\storages\openspec-delivery\runs\<changeId>.json` 记状态，建**独立 worktree + 新分支**（默认 `feat/<changeId>`），不碰主工作区；
-2. 用 planner 模型读代码/规则，写 OpenSpec 文档（不写业务代码）；
-3. 用 developer 模型按文档实现、跑测试、逐条勾选 `tasks.md`；
-4. 用 reviewer 模型独立只读审查并实际跑验证；失败时带着问题清单退回 developer 修复，再复审；
-5. review 通过后由 release 步骤提交到功能分支（**不会 push**），然后在会话里告诉你分支、提交、审查结果；
-6. **你明确同意推送**之后，才用 `push-workflow.js` 推远端。之后会再次确认 `status: pushed`。
+1. 用 `openspec_delivery_prepare` 在 `$DSH_HOME\storages\openspec-delivery\runs\<changeId>.json` 记状态，建**独立 worktree + 新分支**（默认 `feat/<changeId>`），不碰主工作区；
+2. 调用 `openspec_delivery_run`，插件 Host 端用 DSH subagent 依次跑：planner 写 OpenSpec 文档（不写业务代码）→ developer 按文档实现、跑测试、逐条勾选 `tasks.md` → reviewer 独立只读审查并实际跑验证；失败时带着问题清单退回 developer 修复，再复审（最多返工 `maxReviewRounds` 次）；
+3. review 通过后由插件直接调用确定性 `finalize` 提交到功能分支（**不会 push**），然后在会话里告诉你分支、提交、审查结果；
+4. **你明确同意推送**之后，才用 `openspec_delivery_push`（`confirmed: true`）推远端；之后会再次确认 `status: pushed`。
 
-默认会**问到用户**的地方只有：推送确认。需求不明确时，流程会让 planner 把假设写进 `design.md`，并把需要确认的问题放在返回值 `openQuestions` 里，不会在无人值守的 workflow 里停下来等。
+默认会**问到用户**的地方只有：推送确认。需求不明确时，流程会让 planner 把假设写进 `design.md`，并把需要确认的问题放在返回值 `openQuestions` 里，不会在无人值守的流程里停下来等。
 
 ## 阶段与门禁
 
@@ -74,29 +74,34 @@
    ├─ fail → developer 修复 → 再 review
    └─ pass → ④ 提交
 ④ 提交到功能分支（不 push）
-   └─ finalize：校验产物 + tasks 全部 [x] + 单行 Conventional Commit
-⑤ 用户确认 → 推送 → 完成
+   └─ finalize（插件直接执行，不再启动 release 子代理）：校验产物 + tasks 全部 [x] + 单行 Conventional Commit
+⑤ 用户确认 → 推送 → 完成（openspec_delivery_push 直接执行）
 ```
+
+子代理与引擎的契约：
+
+- 每个阶段启动一个独立的 DSH subagent 会话，使用当前调用 Agent 作为父级（`delivery: 'caller'`，结果直接返回给插件，不往父会话注入完成通知）；子代理的 provider/model 来自 `models.<role>`；
+- 子代理最后一条回复必须只输出一个 ` ```json ` 代码块；`engine.mjs` 解析并校验为结构化结果（planner 的 `summary/commitSubject/artifacts/assumptions/openQuestions`、developer 的 `status/summary/changedFiles/tests/blockers`、reviewer 的 `verdict/summary/issues/checks/tasksRemaining`）。解析失败按该阶段 `failed` 停止，不会误提交；
+- 子代理以父 Agent 的 cwd 启动，提示词要求所有写入使用工作副本绝对路径，不得写主仓库；
+- `activation.result` 结算后调用幂等的 `dispose()` 释放容量；释放失败只记日志，不覆盖结果。
 
 `cli.mjs finalize` 的确定性检查（不通过就不提交）：
 
 - `openspec/changes/<changeId>/` 下必须有 `.openspec.yaml`、`proposal.md`、`design.md`、`tasks.md`、至少一份 `specs/**/spec.md`；
 - `tasks.md` 里不能有未勾选的 `- [ ]` 任务，复选框格式必须是 `- [x] …`（不是 `- [X]` 等）；
-- 本次必须有实际改动；commit message 必须是单行 Conventional Commit、不能带正文/引号/反引号/`$`；本仓库记忆要求禁止 Co-Authored-By。
+- 本次必须有实际改动；commit message 必须是单行 Conventional Commit、不能带正文/引号/反引号/`$`；本仓库记忆要求禁止 Co-Authored-By；
 - `push` 必须带 `--confirmed`；只能推功能分支，不 force push、不合并基准分支、不推主分支、不归档 OpenSpec change。
 
-Review 门禁：reviewer 返回 `verdict`、`issues`、`checks`、`tasksRemaining`；workflow 只有当 `verdict=pass`、没有 critical/high、`tasksRemaining=0` 时才允许进入提交。达到返工上限后停在 `needs-human`，不提交、不推送，把问题与 worktree 交给人处理。
+Review 门禁：reviewer 返回 `verdict`、`issues`、`checks`、`tasksRemaining`；引擎只有当 `verdict=pass`、没有 critical/high、`tasksRemaining=0` 时才允许进入提交。达到返工上限后停在 `needs-human`，不提交、不推送，把问题与 worktree 交给人处理。
 
 ## 阶段 Windows 弹窗
 
-- 插件：**`dsh-pharos@0.7.0`**（从 GitHub 固定提交 `ccd4bb90725d8ae3758b1d50c57a7f493e1f6762` 安装到 `desktop` profile，`fiberPhase: active`）。
-  - 必须 ≥ 0.7.0 才支持 `routingRules`。npm 上最新的 0.6.5 没有这个能力，开启 `workflowEvents` 会把每次 agent-start/end 都一起弹出（很吵）；本机因此在后端不需要重启的情况下从 git 安装了 0.7.0 并保留配置。后续更新建议仍固定 git commit。
+- 通知仍由 **`dsh-pharos`**（本机 0.8.0）提供，本流程不实现通知通道。
+- 插件 Host 端在每个阶段广播 `workflow/phase` 事件（载荷与旧 DSH 原生 workflow 相同：`{ id, meta: { name: "OpenSpec 交付 · <changeId>", description } }` + 阶段标题）。dsh-pharos 在 `workflowEvents: true` 时于启动时订阅该事件并按其配置弹 Windows 原生 Toast。
+  - 唯一前提：`$DSH_HOME\profiles\<profile>\pharos.json` 中 `workflowEvents: true` 且 dsh-pharos 已加载；**首次开启 `workflowEvents` 后需重启 DSH** 才会建立订阅。`dsh-pharos` 未安装或关闭时流程照常执行，只是没有桌面提醒。
 - **这是 Windows 全局的系统 Toast，不是 DSH 页面内提示**：dsh-pharos 通过 WinRT `ToastNotificationManager`（AUMID `LeoCjw.DshPharos`）发通知。你切到浏览器、IDEA 等其它窗口，只要 DSH 仍在后台运行（可以最小化），阶段弹窗照样会出现在 Windows 右下角并留在通知中心。
-  - 只有完全退出 DSH 才会中断运行与通知；`workflow/phase` 通知不要求 DSH 在前台（`pageFocused` 只影响标题闪烁兜底）。
-  - 唯一可能「看不到」的是 Windows 侧拦截：通知权限关闭、专注助手/勿扰、或在系统里把 DSH 通知静音；这些情况下可到 Windows 通知中心查看，或到 Windows 设置里放行。
-- 配置：`$DSH_HOME\profiles\desktop\pharos.json`：
-  - `workflowEvents: true`，`workflowLog: false`；
-  - 一条 `routingRules`：`keyword: "openspec-delivery:"` 的 `workflow` 事件 `mute`。agent label 统一是 `openspec-delivery:planner` / `developer` / `reviewer-N` / `release` / `push`，所以**只静默子 agent 的启动/结束**，保留 `phase` 通知。
+  - 只有完全退出 DSH 才会中断运行与通知；`workflow/phase` 通知不要求 DSH 在前台。
+  - 唯一可能「看不到」的是 Windows 侧拦截：通知权限关闭、专注助手/勿扰、或在系统里把 DSH 通知静音。
 - 你会看到类似（Windows 原生 Toast，点击凭据只按 dsh-pharos 自身逻辑跳转）：
   - `工作流「OpenSpec 交付 · xxx」进入阶段：① 需求已确认 → 开始编写 OpenSpec 方案`
   - `…进入阶段：① OpenSpec 方案完成 → 开始编码实现`
@@ -105,9 +110,8 @@ Review 门禁：reviewer 返回 `verdict`、`issues`、`checks`、`tasksRemainin
   - `…进入阶段：③ Code Review 通过 → 开始提交代码到 feat/xxx`
   - `…进入阶段：④ 已提交 abcdef1234 → 等待你确认是否推送`
   - （确认后）`…进入阶段：已确认推送 → 正在推送分支 feat/xxx` → `…进入阶段：分支 feat/xxx 已推送 → OpenSpec 交付全部完成`
-- **生效条件**：`workflowEvents` 的订阅是在 dsh-pharos 加载（启动）时建立的。刚安装/刚改配置后，若当前 DSH 还没加载过插件，请重启一次 DeepSeek Harness 再跑。没看到 Toast 时，先检查 DSH 的 Windows 通知权限、专注助手/勿扰，以及 `pharos.json` 是否被设置页改回；并确认安装了 ≥0.7.0（0.6.5 不认 `routingRules`）。**不要用重跑 workflow 来排障**。
-- 只静默本流程的 agent 通知，不影响 dsh-pharos 的其它提醒（任务完成、审批、提问、错误等）。
-- 原生阶段通知的正文由 dsh-pharos 的 `workflowEvents` 渲染；不额外安装通知插件或脚本。
+- 插件不再广播 `workflow/agent-start` / `workflow/agent-end`，因此不会再产生子代理启动/结束噪音；`pharos.json` 里针对 `keyword: "openspec-delivery:"` 的旧静默规则保留无妨（现在用不到）。
+- 没看到 Toast 时，先检查 dsh-pharos 是否启用、`pharos.json` 的 `workflowEvents`、是否重启过 DSH、Windows 通知权限/专注助手。**不要用重跑流程来排障**。
 
 ## worktree、分支与 node_modules
 
@@ -122,16 +126,14 @@ Review 门禁：reviewer 返回 `verdict`、`issues`、`checks`、`tasksRemainin
 - 主仓库已有 `node_modules` 时，会在 worktree 的对应位置建一个**目录符号链接**（不是 junction），共用依赖，启动快且不重复占盘。符号链接创建需要 Windows 的符号链接权限；失败时不会降级为 junction，而是不链接。
   - **不要**在 worktree 里运行 `pnpm install`：它会改主仓库共享的 `node_modules`。依赖变更请当作 blocker，回到主仓库处理。
   - 删 worktree 时，验证过 `git worktree remove --force` 只会移除 symlink、不动主仓库 `node_modules`；仍建议不要用会跟随符号链接的递归删除工具。
-  - 如果链接没有建立且需要前端验证，developer 可在 `frontend/spark-test` 运行 `pnpm install --offline --frozen-lockfile`（本机实测能用，但约 6 分钟）。
-- worktree 与运行状态默认保留，方便你回看；目前**不自动清理**。需要清理时先确认分支已推送/不再需要，再用 `git worktree remove` 等手工处理（注意上面 symlink 的说明）。
+- worktree 与运行状态默认保留，方便你回看；目前**不自动清理**。
 
 ## 运行状态与手工命令
 
 状态目录：`$DSH_HOME\storages\openspec-delivery\`
 
-- `runs/<changeId>.json`：需求、模型、worktreePath、branch、baseSha、state、commitHash 等；
-- `worktrees/...`：隔离工作副本；
-- `backups/<timestamp>/`：安装 dsh-pharos 前备份的 profile 文件（`package.json`、`cordis.patch.yml` 等）。
+- `runs/<changeId>.json`：需求、模型、worktreePath、branch、baseSha、`status`（`prepared → committed → pushed`）、`engine`（编排进度：`status` / `stage` / `reviewRound` / `review` / `commitHash` 等）、`commitHash` 等；
+- `worktrees/...`：隔离工作副本。
 
 ```powershell
 $cli = "$env:USERPROFILE\.dsh\skills\openspec-delivery\cli.mjs"
@@ -139,7 +141,7 @@ $cli = "$env:USERPROFILE\.dsh\skills\openspec-delivery\cli.mjs"
 # 只看状态（不调用模型）
 node $cli status --change <changeId>
 
-# 手工重新生成推送阶段 workflow 参数（仅 committed 状态有效）
+# 只读预览推送参数（仅 committed 状态有效）
 node $cli push-args --change <changeId>
 
 # 用户明确确认后推送（不要绕过本命令）
@@ -149,19 +151,18 @@ node $cli push --change <changeId> --confirmed
 node $cli finalize --change <changeId> --commit-subject "feat: 中文一行"
 ```
 
-状态机的 `status`：`prepared → committed → pushed`；workflow 的 `status`：`ready-to-push` / `needs-human` / `failed` / `commit-failed` / `push-failed` / `pushed`。
+状态机的 `status`：`prepared → committed → pushed`；引擎的 `engine.status`：`running` / `ready-to-push` / `needs-human` / `failed` / `commit-failed` / `cancelled` / `committed` / `pushed`。`status` 命令会把 `engineStatus` 与 `stage` 提升到顶层便于读取。
 
 常见错误码：
-`INVALID_CHANGE_ID` / `STATE_EXISTS` / `BRANCH_EXISTS` / `CHANGE_EXISTS` / `ARTIFACTS_INCOMPLETE` / `UNCHECKED_TASKS` / `EMPTY_CHANGE` / `CONFIRMATION_REQUIRED` / `WORKTREE_DIRTY` / `HEAD_MISMATCH` / `PUSH_FAILED` / `ALREADY_PUSHED`。错误都在 stdout JSON 的 `error.code` / `error.message`。
+`INVALID_CHANGE_ID` / `STATE_EXISTS` / `BRANCH_EXISTS` / `CHANGE_EXISTS` / `ARTIFACTS_INCOMPLETE` / `UNCHECKED_TASKS` / `EMPTY_CHANGE` / `CONFIRMATION_REQUIRED` / `WORKTREE_DIRTY` / `HEAD_MISMATCH` / `PUSH_FAILED` / `ALREADY_PUSHED` / `INVALID_STATE` / `RUN_IN_PROGRESS`。错误都在 stdout JSON 的 `error.code` / `error.message`。
 
 ## 限制与验收边界（请先读）
 
 - **不是完全无人值守**：review 通过后会自动 commit，但 push 永远要你确认；review 多轮仍不过会停在 `needs-human`。这是有意的。
 - **不能自动合并、归档、建 PR**。它交付的是已审查并推送的功能分支，合入由你决定。
-- **无自动断点恢复**：DSH 原生 workflow 不支持保存脚本或运行中恢复；中断后可以用 `status` 的 state 和 worktree 人工续作，目前没有一键自动续跑。
+- **无自动断点恢复**：中断或失败后保留 worktree 与状态；可以人工修复后 `finalize`，或在 `status` 仍为 `prepared` 时重新调用 `openspec_delivery_run`（会从方案阶段重跑）。`engine.status === 'running'` 且 15 分钟内更新过的运行会被拒绝并发重跑（`RUN_IN_PROGRESS`）。
 - **review 是“模型只读”而不是沙箱**：reviewer 可能被 prompt 禁止改文件，但它运行在完整工具面下；确定性门禁（产物存在、tasks 勾选、commit 格式、push 确认）在 CLI 里，review 本身的质量取决于模型与它真正跑了哪些检查。
-- **依赖环境**：需要包含 `workflow` native 工具的 Standard/Web 预设；本机是 DSH 0.3.0-rc.4，已验证 `workflow` 的 provider/model 路由可指向 `iflytek`（不受子代理可选模型列表限制）。Node >= 20（实测 Node 24.15）；Git 需要本地 `user.name`/`user.email` 和可推送的 `origin`。
-- **本流程不初始化 OpenSpec**：目标仓库基准提交里至少要已有 `openspec/` 目录；`openspec/config.yaml` 可选（有就按其中规则写，没有就按已有 `openspec/changes/` 的写法及 `proposal.md` / `design.md` / `tasks.md` / `specs/**/spec.md` 的结构写）。完全未初始化的仓库会被明确拦住。
+- **依赖环境**：DSH `0.4.0-rc.1+` 且 profile 提供 `subagents` 服务（默认 `spawn` 后端）；目标仓库需要 `openspec/` 目录；Git 需要本地 `user.name`/`user.email` 和可推送的 `origin`。
 - **shell 引号**：commit subject 不能包含双引号、反引号或 `$`；planner 生成的非法 subject 会回退为 `feat: 实现 <changeId>`，并由 CLI 再校验一次。
 - **阶段通知的点击**：dsh-pharos 的 workflow 帧以 runId 作为 sessionId，点击大概率不会像普通会话通知那样精确跳回；不要依赖通知点击导航。
 
@@ -170,16 +171,14 @@ node $cli finalize --change <changeId> --commit-subject "feat: 中文一行"
 不调用真实模型、只用临时 Git 仓库的自动化测试：
 
 ```powershell
-node --test "$env:USERPROFILE\.dsh\skills\openspec-delivery\tests\cli.test.mjs" "$env:USERPROFILE\.dsh\skills\openspec-delivery\tests\workflow.test.mjs"
+cd E:\MyRepository\dsh-openspec-delivery
+npm test
 ```
 
-当前 15 项全部通过。覆盖：独立 worktree/主工作区隔离、未勾选 tasks 拒绝提交、finalize 不推送、无 `--confirmed` 拒绝推送、远端 bare 仓库真实 push、幂等重复调用、状态迁移、review 返工/上限/blocked/planner 无结果、阶段顺序、不安全 commitSubject 回退、无 `openspec/config.yaml` 的兼容与未初始化拒绝、workflow schema 子集检查、push workflow 成功/失败。
+等价于：
 
-### 2026-12-23 端到端验证（临时 demo 仓库 + 临时 bare remote，不触碰主仓库）
+```powershell
+node --test skills/openspec-delivery/tests/cli.test.mjs skills/openspec-delivery/tests/engine.test.mjs skills/openspec-delivery/tests/runner.test.mjs
+```
 
-- 需求：给小工具库增加 `slugify(text)`、单元测试与 README 用法，保持 `normalizeSpaces` 不变。
-- 模型：planner `feishu/gpt-6-astra` → developer `feishu/deepseek-flash` → reviewer `feishu/gpt-6.3-astra`；最终一次完整运行启动 4 个 workflow 子 agent（planner / developer / reviewer / release）。
-- 结果：1 轮 review 通过，`issues=[]`；`checks` 实际运行 `node --test test/*.test.mjs`，10/10 通过；`tasks.md` 3/3 `[x]`。
-- workflow 返回 `ready-to-push` → `cli.mjs status` 确认 `status=committed`、`commitHash=6f11143b0858b870ed6cc4b6a47e358299e98667`、`dirty=false`；此时远端还没有 `feat/add-slugify-helper`。
-- 模拟用户确认后跑 `push-workflow.js`：返回 `pushed`，`status` 为 `pushed`；远端 `refs/heads/feat/add-slugify-helper` 指向同一 commit，主分支仍是 `4b646df`。
-- 备注：planner 选的 commit subject 是 `docs: 新增 slugify 工具 OpenSpec 方案`（提交包含 `src/slugify.mjs` 与测试）；已把“按实质变更选 type”的提示补进 planner prompt，下次执行会要求新增行为用 `feat:`。
+当前 30 项全部通过。覆盖：独立 worktree/主工作区隔离、未勾选 tasks 拒绝提交、finalize 不推送、无 `--confirmed` 拒绝推送、远端 bare 仓库真实 push、幂等重复调用、状态迁移、编排引擎阶段顺序与模型路由、review 返工/上限/blocked/取消/子代理异常结束、planner 非法返回、不安全 commitSubject 回退、JSON 代码块解析与归一化、通知与进度写入失败降级、subagent runner 契约（spawn 后端、agentOptions、delivery caller、dispose）、dsh-pharos `workflow/phase` 事件载荷、无 `openspec/config.yaml` 的兼容与未初始化拒绝。

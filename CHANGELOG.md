@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0
+
+- 原生 subagent 编排：新增 `engine.mjs` / `runner.mjs` / `prompts.mjs` / `notify.mjs`，由插件 Host 端通过 DSH `ctx.subagents.startActivation()` 按阶段启动独立子代理（planner → developer → reviewer 返工循环 → 确定性提交），不再依赖 DSH 原生 `workflow` 工具（该工具已在 `v0.3.0-rc.3` 移除）；
+- 新增 Host 工具 `openspec_delivery_run`：读取 `prepare` 写入的运行状态，按配置的 `models.*.provider/model` 路由每个阶段，review 通过后直接调用 `finalizeRun` 提交（release 不再单独启动子代理）；
+- 阶段通知继续复用 `dsh-pharos`：插件只广播其 `workflowEvents` 订阅的 `workflow/phase` 事件，不再自行实现 Toast/Webhook；`openspec_delivery_push` 在确认后直接推送并发送推送阶段通知；
+- 运行状态新增 `engine` 字段记录编排进度（`status` / `stage` / `reviewRound` / `review` / `commitHash` 等），`openspec_delivery_status` 与 CLI `status` 顶层返回 `engineStatus` 与 `stage`；新增 `recordEngineState` / `loadRun` 辅助函数；
+- 移除 `workflow.js` 与 `push-workflow.js`；新增 `npm test`（`node --test`，覆盖编排引擎、subagent/通知适配器与 CLI 集成）；
+- 更新内置 skill、设置页文案、locale、README 与 `subagentProvider` 配置项（默认 `spawn`）。
+
+## 0.4.0
+
+- 适配 DSH `0.4.0-rc.1`：将 `engines.dsh` 从 `^0.3.0-rc.5` 调整为 `^0.4.0-rc.1`，并将可选 peer `@deepseek-ai/dsh-tools` 对齐到 `0.4.0-rc.1`；
+- 在 DSH `0.4.0-rc.1` 上确认 Host Config、`defineTool` 工具、内置 skill 注册与 Settings 页面槽位接口仍然可用；
+- 标注 DSH `0.3.0-rc.3` 升级指南已移除原生 `workflow` 工具与 `workflow/phase` 事件，依赖它的阶段编排需要后续迁移。
+
 ## 0.3.0
 
 - 将 planner、developer、reviewer 的 provider/model 配置改为基于 DSH `llm-pi-ai` 配置目录的下拉选择；

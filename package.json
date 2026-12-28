@@ -1,6 +1,6 @@
 {
   "name": "dsh-openspec-delivery",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "description": "Configurable OpenSpec plan, development, independent review and Git delivery workflow for DeepSeek Harness.",
   "private": false,
   "author": {
@@ -21,12 +21,16 @@
     "dsh-plugin",
     "openspec",
     "workflow",
+    "subagent",
     "code-review",
     "git-worktree",
     "developer-tools",
     "ai-delivery"
   ],
   "type": "module",
+  "scripts": {
+    "test": "node --test skills/openspec-delivery/tests/cli.test.mjs skills/openspec-delivery/tests/engine.test.mjs skills/openspec-delivery/tests/runner.test.mjs"
+  },
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
@@ -52,10 +56,10 @@
   ],
   "license": "MIT",
   "engines": {
-    "dsh": "^0.3.0-rc.5"
+    "dsh": "^0.4.0-rc.1"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.5",
+    "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
     "@deepseek-ai/schemastery": "^3.20.1"
   },
   "peerDependenciesMeta": {

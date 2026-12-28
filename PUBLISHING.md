@@ -1,28 +1,20 @@
 # 发布准备清单
 
-当前源码已绑定公开 GitHub 仓库 `https://github.com/cf1875/openspec-delivery`，但 npm 账号尚未登录，且 GitHub 网络连接需要先恢复。npm 包名目前使用 `dsh-openspec-delivery`；正式发布前请确认这个包名可用且属于你的 npm 账号。
+当前源码已绑定公开 GitHub 仓库 `https://github.com/cf1875/openspec-delivery`。0.5.0 起插件使用 DSH `0.4.0-rc.1` 的 subagent 编排，不再依赖 DSH 原生 `workflow` 工具。
 
-四步后续操作请以 [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) 为准；本文件保留发布规则和背景说明。
+发布前检查：
 
-发布前必须完成：
+1. `npm test` 通过（30 项：CLI 集成 + 编排引擎 + subagent/通知适配器）；
+2. `npm pack --dry-run` 通过，确认 `index.js`、`client.js`、`cordis.patch.yml`、`locale/`、`icon.svg`、`skills/openspec-delivery/`（含 `engine.mjs` / `runner.mjs` / `notify.mjs` / `prompts.mjs` / `cli.mjs` / `lib.mjs` / `tests/`）与文档均在包内；
+3. 在 DSH `0.4.0-rc.1` profile 中重新加载插件，确认 Host Config、`openspec_delivery_run` 等工具与设置页仍可用；
+4. 发布 npm 包：`npm publish --access public --registry https://registry.npmjs.org/`（本机 `.npmrc` 默认 registry 是镜像，发布时必须显式指定 npmjs）；
+5. 在 GitHub 创建 Release：推送 tag `v0.5.0`，标题 `dsh-openspec-delivery v0.5.0`，说明复制 `CHANGELOG.md` 的 `0.5.0` 内容；
+6. 给公开 GitHub 仓库添加 `dsh-plugin` 等 topics；
+7. 复制仓库根目录的 `MARKET_SUBMISSION.yml` 到 `awesome-dsh-plugin/data/plugins/cf1875__openspec-delivery.yml`，提交 catalog PR，等待 dshmarket/Discover 同步。
 
-1. 确认 GitHub 仓库 `cf1875/openspec-delivery` 可以正常访问；
-2. 确认 npm 包名 `dsh-openspec-delivery` 可用，并执行 `npm login` / `npm whoami`；
-3. 运行 `npm pack --dry-run`，确认 `index.js`、`client.js`、`cordis.patch.yml`、`skills/`、`locale/`、`docs/`、`icon.svg`、许可证和文档均在包内；
-4. 在干净 DSH profile 做本地目录安装和新 Session 验证；
-5. 发布 npm 包：`npm publish --access public`；
-6. 在 GitHub 创建 Release：为真实模型下拉版本创建并推送 tag `v0.3.0`，标题可写 `dsh-openspec-delivery v0.3.0`，说明可直接复制 `CHANGELOG.md` 的内容；
-7. 给公开 GitHub 仓库添加 `dsh-plugin` topic；
-8. 复制仓库根目录的 `MARKET_SUBMISSION.yml` 到 `awesome-dsh-plugin/data/plugins/cf1875__openspec-delivery.yml`，提交 catalog PR，等待 dshmarket/Discover 同步。
+## 兼容范围
 
-## 你需要提供给我的信息
-
-- **npm 包名确认**：默认使用 `dsh-openspec-delivery`；如果你想用带 scope 的名字，例如 `@cf1875/dsh-openspec-delivery`，请明确告诉我；
-- **npm 发布授权**：不要把 token 发给我。请在本机终端执行 `npm login`，完成后告诉我“npm 已登录”；
-- **GitHub 网络/认证**：如果 GitHub 在当前环境可访问，我可以继续执行 push；如果不能，请你在本机终端完成 `git push`，或提供可用的网络环境；
-- **GitHub topic**：请在仓库 Settings → Topics 添加 `dsh-plugin`；也可以在网络恢复后由 GitHub CLI/API 完成；
-- **GitHub Release**：仓库页面 → Releases → Draft a new release → 选择 `v0.3.0` → 填写标题和说明 → Publish release；
-- **市场投稿**：需要你确认是否现在就创建 `awesome-dsh-plugin` 投稿文件并提交 PR。PR 合并前不会出现在 dshmarket；
-- **兼容范围**：当前按 DSH `0.3.0-rc.5` 声明；如果你要支持更宽版本，需要先在对应版本验证。
-
-当前兼容声明以 DSH `0.3.0-rc.5` 为基线，正式发布前应根据验证结果调整 `engines.dsh`。
+- `engines.dsh`: `^0.4.0-rc.1`；
+- 需要 DSH profile 提供 `subagents` 服务与 `spawn` 后端（`subagent-spawn-in-process`）；默认 `subagentProvider: spawn`；
+- 阶段通知复用 `dsh-pharos` 的 `workflowEvents`（插件广播 `workflow/phase` 事件）；未安装 dsh-pharos 时流程照常执行，仅无桌面提醒；
+- 更早的 DSH 0.3.x 没有本插件使用的 subagent API，且原生 workflow 已被移除，不在支持范围内。

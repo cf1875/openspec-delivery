@@ -1,6 +1,6 @@
 # 公开发布后续操作记录
 
-这份清单记录 `dsh-openspec-delivery` 后续公开发布的 A/B/C/D 四步操作。当前不具备 npm 账号，因此暂不执行 npm 发布；以后从本清单继续即可。
+这份清单记录 `dsh-openspec-delivery` 的公开发布步骤与当前完成状态。
 
 ## 当前状态
 
@@ -8,43 +8,47 @@
 - [x] SHA-256 Git 仓库已初始化；`main` 已推送
 - [x] `v0.1.0` tag 已推送（初版，未含设置页面）
 - [x] `v0.2.0` tag 已推送（包含插件自有设置页面）
-- [ ] `v0.3.0` tag 已推送（包含真实 provider/model 下拉目录修复）
-- [x] 插件已从 `E:\MyRepository\dsh-openspec-delivery` 安装到当前 DSH profile
+- [x] `v0.3.0` tag 已推送（包含真实 provider/model 下拉目录修复）
+- [x] 插件已从 `E:\MyRepository\dsh-openspec-delivery` 安装到当前 DSH profile（`link:`）
 - [x] `npm pack --dry-run` 已通过
-- [ ] npm 包已发布
+- [ ] `0.5.0` 提交已推送到 `main`、tag `v0.5.0` 已推送
+- [ ] npm 包已发布（`npm view dsh-openspec-delivery version` 返回 `0.5.0`）
 - [ ] GitHub `dsh-plugin` topic 已添加
 - [ ] GitHub Release 已发布
 - [ ] `awesome-dsh-plugin` catalog PR 已提交并合并
 - [ ] dshmarket / Discover 已同步并完成干净 profile 安装验证
 
-## A. 发布 npm 包（当前阻塞：没有 npm 账号）
+## A. 发布 npm 包
 
-### 需要你准备
+### 首次准备（npm 未登录时）
 
 1. 注册或确认一个 npm 账号：<https://www.npmjs.com/signup>；
-2. 确认包名继续使用 `dsh-openspec-delivery`，或提前告诉我改成 scoped 包名；
-3. 在本机终端登录，不要把 token 发到对话：
+2. 确认包名继续使用 `dsh-openspec-delivery`，或提前改成 scoped 包名；
+3. 在本机登录（不要把 token 发到对话）：
 
 ```powershell
 cd E:\MyRepository\dsh-openspec-delivery
-npm login --registry https://registry.npmjs.org/
-npm whoami
+npm login --auth-type=web --registry https://registry.npmjs.org/
+npm whoami --registry https://registry.npmjs.org/
 ```
 
-### 登录后执行
+> 本机 `.npmrc` 的默认 registry 是 `https://registry.npmmirror.com`，且只有内网 registry 的 token；发布到 npm 官方源时必须显式加 `--registry https://registry.npmjs.org/`。
+
+### 发布
 
 ```powershell
 cd E:\MyRepository\dsh-openspec-delivery
+$env:HTTP_PROXY='http://127.0.0.1:7897'; $env:HTTPS_PROXY='http://127.0.0.1:7897'
 npm pack --dry-run
-npm publish --access public
-npm view dsh-openspec-delivery version
+npm publish --access public --registry https://registry.npmjs.org/
+npm view dsh-openspec-delivery version --registry https://registry.npmjs.org/
 ```
 
 ### 完成标准
 
-- `npm whoami` 返回你的 npm 用户名；
-- `npm publish --access public` 成功；
-- `npm view dsh-openspec-delivery version` 返回 `0.3.0`；
+- `npm whoami --registry https://registry.npmjs.org/` 返回你的 npm 用户名；
+- `npm publish --access public --registry https://registry.npmjs.org/` 成功；
+- `npm view dsh-openspec-delivery version --registry https://registry.npmjs.org/` 返回 `0.5.0`；
 - 用 npm 包在干净 DSH profile 安装一次并确认插件加载。
 
 ## B. 给 GitHub 仓库添加 `dsh-plugin` topic
@@ -61,13 +65,14 @@ dsh-plugin
 deepseek-harness
 openspec
 workflow
+subagent
 developer-tools
 git-worktree
 ```
 
 ### 完成标准
 
-仓库 API 或页面能看到至少 `dsh-plugin` topic。当前检查结果是 topic 为空，因此这一步尚未完成。
+仓库 API 或页面能看到至少 `dsh-plugin` topic。
 
 ## C. 创建 GitHub Release
 
@@ -75,14 +80,14 @@ git-worktree
 
 1. 打开 <https://github.com/cf1875/openspec-delivery/releases>；
 2. 点击 **Draft a new release**；
-3. 选择已经推送的 tag：`v0.3.0`；
-4. 标题填写：`dsh-openspec-delivery v0.3.0`；
-5. 发布说明复制 [CHANGELOG.md](CHANGELOG.md) 的 `0.3.0` 内容；
+3. 选择已经推送的 tag：`v0.5.0`；
+4. 标题填写：`dsh-openspec-delivery v0.5.0`；
+5. 发布说明复制 [CHANGELOG.md](CHANGELOG.md) 的 `0.5.0` 内容；
 6. 点击 **Publish release**。
 
 ### 完成标准
 
-GitHub Releases 页面能看到公开的 `dsh-openspec-delivery v0.2.0` Release。
+GitHub Releases 页面能看到公开的 `dsh-openspec-delivery v0.5.0` Release。
 
 ## D. 提交 `awesome-dsh-plugin` catalog PR
 
@@ -119,14 +124,3 @@ git push -u origin catalog/cf1875-openspec-delivery
 - PR 已合并；
 - dshmarket Discover 中能搜索到插件；
 - 从 Discover 安装到干净 profile 成功。
-
-## 后续回到本项目时怎么继续
-
-你只需要告诉我以下任意一句：
-
-- “npm 已注册并登录，继续 A”；
-- “B 已经添加 topic，继续 C”；
-- “GitHub Release 已完成，继续 D”；
-- “catalog PR 已合并，帮我验证 dshmarket”。
-
-我会先读取本清单和当前远端状态，再从未完成的步骤继续，不重复已经完成的 GitHub 推送和本地验证。

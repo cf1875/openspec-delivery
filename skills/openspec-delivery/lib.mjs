@@ -1,14 +1,15 @@
 /**
  * OpenSpec 交付流水线的本地辅助库。
  *
- * 它负责 workflow 无法自己完成、且必须可靠执行的确定性操作：
+ * 它负责阶段编排引擎与子代理无法自己完成、且必须可靠执行的确定性操作：
  *   1. prepare —— 从主仓库 HEAD 建独立 worktree 与新分支，写运行状态；
  *   2. finalize —— 校验 OpenSpec 产物和任务勾选，提交全部改动（不 push）；
  *   3. push —— 仅当用户确认后，把已审查通过的提交推到远端；
- *   4. status / push-args —— 给 skill 与推送阶段读取运行状态。
+ *   4. status / push-args —— 给 skill、推送阶段与状态通知读取运行状态；
+ *   5. recordEngineState —— 插件 subagent 编排引擎（engine.mjs）把阶段进度写入运行状态。
  *
  * 约定：所有命令只把机器可读 JSON 写到 stdout；失败也输出 `{ ok: false, error }`。
- * 本文件不涉及模型调用；模型路由与阶段编排在 workflow.js / push-workflow.js 中。
+ * 本文件不涉及模型调用；模型路由与阶段编排在 engine.mjs / runner.mjs 中。
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -585,6 +586,9 @@ export function finalizeRun(options, runtimeConfig) {
   state.filesChanged = staged;
   state.tasks = artifacts.tasks;
   state.artifactSummary = { specFiles: artifacts.specFiles };
+  if (state.engine && typeof state.engine === 'object') {
+    state.engine = { ...state.engine, status: 'committed', stage: 'commit', message: null, commitHash, commitSubject: subject, updatedAt: nowIso() };
+  }
   state.updatedAt = nowIso();
   saveState(stateRoot, state);
   return {
@@ -651,6 +655,9 @@ export function pushRun(options, runtimeConfig) {
   state.pushedAt = nowIso();
   state.updatedAt = nowIso();
   state.pushOutput = trimForError(pushed.stderr || pushed.stdout, 2000);
+  if (state.engine && typeof state.engine === 'object') {
+    state.engine = { ...state.engine, status: 'pushed', stage: 'push', message: null, updatedAt: nowIso() };
+  }
   saveState(stateRoot, state);
   return {
     ok: true,
@@ -674,6 +681,9 @@ export function statusRun(options, runtimeConfig) {
   const result = { ok: true, ...state };
   delete result.requirement;
   result.requirementPreview = typeof state.requirement === 'string' ? state.requirement.slice(0, 180) : '';
+  // 把编排引擎的最新进度提升到顶层，方便 skill 与 agent 直接判断流程停在哪一步。
+  result.engineStatus = state.engine && typeof state.engine === 'object' ? (state.engine.status ?? null) : null;
+  result.stage = state.engine && typeof state.engine === 'object' ? (state.engine.stage ?? null) : null;
   if (existsSync(state.worktreePath)) {
     const head = runGit(state.worktreePath, ['rev-parse', 'HEAD'], { allowFailure: true });
     result.currentHead = head.status === 0 ? head.stdout.trim() : null;
@@ -684,7 +694,37 @@ export function statusRun(options, runtimeConfig) {
   return result;
 }
 
-/** 生成推送阶段 workflow 的参数（仍不会自己 push；push 由 push-workflow 的 agent 在用户确认后执行）。 */
+/**
+ * 读取运行状态与解析后的配置，供 Host 工具（run/push）和编排进度写入复用。
+ * @param {Record<string, string|boolean|undefined>} options
+ * @param {object} [runtimeConfig] Host 插件的归一化配置
+ */
+export function loadRun(options, runtimeConfig) {
+  const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
+  const stateRoot = resolveStateRoot(options, config);
+  const changeId = validateChangeId(String(options.change || '').trim());
+  const state = loadState(stateRoot, changeId);
+  return { config, stateRoot, changeId, state };
+}
+
+/**
+ * 把阶段编排进度合并进运行状态的 `engine` 字段。
+ * 每次写入都会重新读取状态文件，只覆盖 `engine`，不会改动 `status`、`commitHash` 等既有字段。
+ * @param {Record<string, string|boolean|undefined>} options CLI 风格选项（change / state-dir / config）
+ * @param {object} [runtimeConfig] Host 插件的归一化配置
+ * @param {object} patch 要合并进 `engine` 的字段（如 status / stage / reviewRound）
+ */
+export function recordEngineState(options, runtimeConfig, patch) {
+  if (!patch || typeof patch !== 'object') throw new CliError('INVALID_PATCH', 'recordEngineState 需要对象类型的进度补丁。');
+  const { stateRoot, state } = loadRun(options, runtimeConfig);
+  const previous = state.engine && typeof state.engine === 'object' ? state.engine : {};
+  state.engine = { ...previous, ...patch, updatedAt: nowIso() };
+  state.updatedAt = nowIso();
+  saveState(stateRoot, state);
+  return state.engine;
+}
+
+/** 生成推送阶段的参数（只读预览；真正 push 由用户确认后的 push 工具/CLI 执行）。 */
 export function pushArgsRun(options, runtimeConfig) {
   const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
   const stateRoot = resolveStateRoot(options, config);

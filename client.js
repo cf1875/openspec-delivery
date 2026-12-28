@@ -19,7 +19,7 @@ window.__ModuleLoader__.load({
     /** 默认配置，仅在 Host 配置尚未返回时用于显示初始表单。 */
     const DEFAULTS = {
       models: {
-        planner: { provider: 'feishu', model: 'gpt-6.3-astra' },
+        planner: { provider: 'feishu', model: 'gpt-6-astra' },
         developer: { provider: 'feishu', model: 'deepseek-flash' },
         reviewer: { provider: 'feishu', model: 'gpt-6.3-astra' },
       },
@@ -234,7 +234,7 @@ window.__ModuleLoader__.load({
           if (snapshotStatus !== 'ready') throw new Error(zh ? '配置仍在加载，暂时不能保存。' : 'The configuration is still loading.')
           if (!writable) throw new Error(zh ? '当前 profile 配置不可写。' : 'The current profile configuration is read-only.')
           await saveForm(form, draft, revision)
-          setStatus(zh ? '已保存，新的 OpenSpec workflow 会读取最新配置。' : 'Saved. New OpenSpec workflows will use the latest configuration.')
+          setStatus(zh ? '已保存，下一次 OpenSpec 交付运行会读取最新配置。' : 'Saved. The next OpenSpec delivery run will use the latest configuration.')
         } catch (saveError) {
           setError(saveError?.message || String(saveError))
         } finally {
@@ -246,8 +246,8 @@ window.__ModuleLoader__.load({
         h('style', null, STYLE),
         h('h2', null, zh ? 'OpenSpec 交付' : 'OpenSpec delivery'),
         h('p', { className: 'os-intro' }, zh
-          ? '配置方案、开发和独立 Code Review 阶段使用的模型。配置保存到当前 DSH profile；已运行的 workflow 不会被中途切换。'
-          : 'Configure the models used for planning, development and independent Code Review. Settings are saved to this DSH profile; running workflows are not changed midway.'),
+          ? '配置方案、开发和独立 Code Review 阶段使用的模型。每个阶段会由插件启动独立的 DSH subagent 子代理执行；配置保存到当前 DSH profile，已开始的交付运行不会被中途切换。'
+          : 'Configure the models used for planning, development and independent Code Review. Each stage runs in its own DSH subagent started by the plugin. Settings are saved to this DSH profile; a running delivery is not changed midway.'),
         h(ModelCard, { role: 'planner', title: zh ? '方案阶段' : 'Planning stage', hint: zh ? '负责编写 OpenSpec proposal、design、tasks 和 specs。' : 'Writes the OpenSpec proposal, design, tasks and specs.', draft, setDraft, catalog }),
         h(ModelCard, { role: 'developer', title: zh ? '开发阶段' : 'Development stage', hint: zh ? '负责按方案实现代码；review 失败时也使用该模型返工。' : 'Implements the plan and handles review fixes.', draft, setDraft, catalog }),
         h(ModelCard, { role: 'reviewer', title: zh ? '独立审查阶段' : 'Independent review stage', hint: zh ? '只读审查实现、规格和验证结果。' : 'Reviews implementation, specifications and verification read-only.', draft, setDraft, catalog }),
@@ -271,7 +271,7 @@ window.__ModuleLoader__.load({
               h('input', { id: 'os-branch-prefix', value: draft.git.branchPrefix, onChange: (event) => setDraft((current) => ({ ...current, git: { ...current.git, branchPrefix: event.target.value } })) }),
             ),
           ),
-          h('p', { className: 'os-hint' }, zh ? 'worktreeRoot、stateDir 和 node_modules symlink 仍可通过插件配置文件调整；首次版本优先保证模型配置简单可靠。' : 'worktreeRoot, stateDir and node_modules symlink remain available in the plugin configuration for advanced setups.'),
+          h('p', { className: 'os-hint' }, zh ? 'subagentProvider、worktreeRoot、stateDir 和 node_modules symlink 仍可通过插件配置文件调整；首次版本优先保证模型配置简单可靠。' : 'subagentProvider, worktreeRoot, stateDir and node_modules symlink remain available in the plugin configuration for advanced setups.'),
         ),
         h('div', { className: 'os-actions' },
           h('button', { type: 'button', disabled: saving || snapshotStatus !== 'ready' || !writable, onClick: save }, saving ? (zh ? '保存中…' : 'Saving…') : (zh ? '保存配置' : 'Save settings')),

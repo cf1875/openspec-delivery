@@ -13,6 +13,7 @@
           reviewer:
             provider: 'feishu'
             model: 'gpt-6.3-astra'
+        subagentProvider: 'spawn'
         git:
           remote: 'origin'
           baseBranch: ''

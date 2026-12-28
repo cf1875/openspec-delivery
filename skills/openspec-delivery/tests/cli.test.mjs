@@ -94,6 +94,21 @@ test('prepare 建独立 worktree/新分支且不改主工作区', () => {
   assert.equal(git(remote, ['for-each-ref', '--format=%(refname)', 'refs/heads']), '', 'prepare 不应推送');
 });
 
+test('recordEngineState 只更新 engine 进度，不影响 status 与 finalize 门禁', async () => {
+  const { recordEngineState } = await import(pathToFileURL(path.join(SKILL_DIR, 'lib.mjs')).href);
+  const options = { change: 'demo-change', 'state-dir': stateDir, config: CONFIG };
+  const engine = recordEngineState(options, undefined, { status: 'running', stage: 'review', reviewRound: 1 });
+  assert.equal(engine.status, 'running');
+  assert.equal(engine.stage, 'review');
+  assert.equal(typeof engine.updatedAt, 'string');
+
+  const status = runCli(['status', '--change', 'demo-change', '--state-dir', stateDir, '--config', CONFIG]);
+  assert.equal(status.json.status, 'prepared', '编排进度不能改变持久状态');
+  assert.equal(status.json.engineStatus, 'running');
+  assert.equal(status.json.stage, 'review');
+  assert.equal(status.json.engine.reviewRound, 1);
+});
+
 test('finalize 拒绝未勾选的 tasks.md', () => {
   const { json } = runCli(['status', '--change', 'demo-change', '--state-dir', stateDir, '--config', CONFIG]);
   const wt = json.worktreePath;
