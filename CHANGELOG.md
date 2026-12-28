@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1
+
+- 修复 npm 包遗漏 `cordis.patch.yml` 的发布阻断，确保从 npm / dshmarket 安装时能加载 bundle patch；版本递增到 `0.5.1`，不覆盖已发布的 `0.5.0`；
+- finalize / push / push-args 统一要求插件自有编排写入的独立 Code Review 通过记录，阻断直接调用 finalize 绕过 reviewer；
+- Host `openspec_delivery_push` 接入 DSH Approval service，除了对话中的 `confirmed: true` 外还必须取得一次性用户审批，审批不可用或拒绝时 fail closed；
+- 将顶层静态导入的 `@deepseek-ai/dsh-tools` 与 `@deepseek-ai/schemastery` 声明为必需 peer dependency，并更新验证用例与安全文档。
+
 ## 0.5.0
 
 - 原生 subagent 编排：新增 `engine.mjs` / `runner.mjs` / `prompts.mjs` / `notify.mjs`，由插件 Host 端通过 DSH `ctx.subagents.startActivation()` 按阶段启动独立子代理（planner → developer → reviewer 返工循环 → 确定性提交），不再依赖 DSH 原生 `workflow` 工具（该工具已在 `v0.3.0-rc.3` 移除）；

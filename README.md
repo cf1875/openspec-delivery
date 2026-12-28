@@ -32,7 +32,8 @@
 ## 安全边界
 
 - `openspec_delivery_run` 由 Agent 会话调用，使用 DSH subagent 在隔离 worktree 中读写文件；它不会修改主工作区，也不会 push / merge；
-- `openspec_delivery_push` 必须同时收到 `confirmed: true`，并再次通过 CLI 的确认门禁；skill 仍要求先得到用户明确同意；
+- `openspec_delivery_finalize` 只接受本插件编排引擎写入的 reviewer 通过记录，不能直接绕过独立审查提交；
+- `openspec_delivery_push` 必须同时收到 `confirmed: true`、通过 CLI 的确认门禁和 DSH Approval service 的一次性用户审批；skill 仍要求先得到用户明确同意；
 - 直接调用 `openspec_delivery_push` 但未确认时，会先解析并提示 `remote/branch/commit` 目标摘要，然后拒绝执行；
 - 插件不自动 merge、不推主分支、不归档 OpenSpec change；
 - 插件不依赖 `dsh-pharos`，通知能力缺失时优雅降级；

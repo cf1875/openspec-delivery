@@ -1,6 +1,6 @@
 {
   "name": "dsh-openspec-delivery",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Configurable OpenSpec plan, development, independent review and Git delivery workflow for DeepSeek Harness.",
   "private": false,
   "author": {
@@ -42,6 +42,7 @@
   "files": [
     "index.js",
     "client.js",
+    "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
     "skills/openspec-delivery",
@@ -60,15 +61,7 @@
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "0.4.0-rc.1",
-    "@deepseek-ai/schemastery": "^3.20.1"
-  },
-  "peerDependenciesMeta": {
-    "@deepseek-ai/dsh-tools": {
-      "optional": true
-    },
-    "@deepseek-ai/schemastery": {
-      "optional": true
-    }
+    "@deepseek-ai/schemastery": "^3.21.0"
   },
   "dsh": {
     "bundle": {

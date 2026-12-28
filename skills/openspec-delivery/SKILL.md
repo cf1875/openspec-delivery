@@ -75,7 +75,7 @@ node "<skillDir>\cli.mjs" status --change "<changeId>"
 返回的 `status` 是持久生命周期（`prepared` / `committed` / `pushed`），`engineStatus` 与 `stage` 是编排引擎的最新进度（`ready-to-push` / `needs-human` / `failed` / `commit-failed` / `cancelled` 等）。
 
 - 如果工具返回值是 `ready-to-push`，但 `status` 的 `status` 不是 `committed`：以 CLI 状态为准，不要对用户说“已提交”。报告不一致与 `worktreePath` 让用户处理。
-- 如果 `engineStatus` / 返回值是 `needs-human` / `failed` / `commit-failed` / `cancelled`：把 `stage`、`review.issues`、`blockers` 或 `message` 用中文摘要告诉用户；**绝不能**自行 push 或绕过 review/门禁。可以提示用户：修改 worktree 后可让助手检查再手动 `openspec_delivery_finalize`；或确认后重新调用 `openspec_delivery_run`（会从方案阶段重跑，仅当 `status` 仍为 `prepared`）。
+- 如果 `engineStatus` / 返回值是 `needs-human` / `failed` / `commit-failed` / `cancelled`：把 `stage`、`review.issues`、`blockers` 或 `message` 用中文摘要告诉用户；**绝不能**自行 push 或绕过 review/门禁。可以提示用户：修改 worktree 后让助手重新走 reviewer；`openspec_delivery_finalize` 也会拒绝缺少本次 reviewer 通过记录的状态；或确认后重新调用 `openspec_delivery_run`（会从方案阶段重跑，仅当 `status` 仍为 `prepared`）。
 - `ready-to-push` 时向用户汇报：`branch`、`commitHash`（可短写）、`commitSubject`、`reviewRounds`、`review.summary`、关键 `filesChanged`、`worktreePath`，以及 planner 的 `openQuestions` / `assumptions`（如果有）。然后**明确问用户**：“是否把这一个提交推送到 `<remote>/<branch>`？”
 - **在用户明确回答“推送/可以/推”之前，不得执行 push，也不得调用 `openspec_delivery_push`。** 用户说“不推/先这样”就停，功能分支与 worktree 保留。
 
@@ -89,7 +89,7 @@ node "<skillDir>\cli.mjs" push-args --change "<changeId>"
 
    若返回 `ALREADY_PUSHED` / `NOT_COMMITTED` 等错误，按错误提示告诉用户，不要绕路。
 2. 用户明确确认后，调用 `openspec_delivery_push`：
-   - 参数：`{ "changeId": "<changeId>", "confirmed": true }`。`confirmed` 只有在用户明确说“推送/可以推/确认推送”后才能传 `true`。
+   - 参数：`{ "changeId": "<changeId>", "confirmed": true }`。`confirmed` 只有在用户明确说“推送/可以推/确认推送”后才能传 `true`；随后插件还会请求 DSH Approval service 的一次性 `allowed-once` 用户审批，审批拒绝或不可用时 fail closed。
    - 插件直接调用确定性 `push`（不启动子代理、不改代码），并广播阶段事件：「已确认推送 → 正在推送分支 `<branch>`」→「分支 `<branch>` 已推送 → OpenSpec 交付全部完成」；失败时广播「推送未成功 → 请查看会话中的原因」。
    - 独立 skill 模式（无插件工具）才使用 CLI：
 
@@ -113,7 +113,7 @@ node "<skillDir>\cli.mjs" push --change "<changeId>" --confirmed
 
 - 主流程只能通过插件工具 `openspec_delivery_run`（插件 Host 端 subagent 编排）执行；它不可用时停止并告知用户，不要用普通 subagent 循环假装是同一流程。
 - 不直接编辑业务代码，不手工 `git commit` / `git push` / 切换或合并主分支；所有写操作都交给上面的编排引擎与 CLI。
-- 不绕过 `cli.mjs` 的门禁：`UNCHECKED_TASKS`（tasks.md 还有未勾选）、`CONFIRMATION_REQUIRED`（未确认 push）、`WORKTREE_DIRTY`、`HEAD_MISMATCH`、`ARTIFACTS_INCOMPLETE` 都是阻塞条件。
+- 不绕过 `cli.mjs` 的门禁：`REVIEW_REQUIRED`（缺少 reviewer 通过记录）、`UNCHECKED_TASKS`（tasks.md 还有未勾选）、`CONFIRMATION_REQUIRED`（未确认 push）、`WORKTREE_DIRTY`、`HEAD_MISMATCH`、`ARTIFACTS_INCOMPLETE` 都是阻塞条件。
 - 不改主仓库当前工作区；不删用户的未提交改动；不改无关文件；不把密钥写进任何文件。
 - push 只能发生在用户明确确认之后；push 目标是功能分支 `<branch>`，不是基准分支。不 force push、不 merge、不 delete branch、不 archive OpenSpec change。
 - 单行 commit message（Conventional Commit，中文），不要 body、不要 Co-Authored-By。
@@ -123,5 +123,5 @@ node "<skillDir>\cli.mjs" push --change "<changeId>" --confirmed
 - `openspec_delivery_prepare` 会创建 worktree、分支和状态文件，属于确定性写操作；调用前必须已经确认用户要求执行本流程。
 - `openspec_delivery_run` 会启动子代理读写工作副本并最终提交，属于高影响写操作；只应在用户明确要求执行本流程且 `prepare` 成功后调用。它需要由 Agent 会话调用（DSH subagent 以当前 Agent 为父级）。
 - `openspec_delivery_finalize` 只允许在 review 通过且 tasks 全勾选后使用，不会 push 或 merge。
-- `openspec_delivery_push` 的 `confirmed` 只有在用户明确说“推送/可以推/确认推送”后才能传 `true`；不能用模型自行推断或代替用户确认。
+- `openspec_delivery_push` 的 `confirmed` 只有在用户明确说“推送/可以推/确认推送”后才能传 `true`；Host 工具还必须通过 DSH Approval service 的一次性用户审批，不能用模型自行推断、伪造或代替用户确认。
 - 没有 `dsh-pharos` 时不要自行实现通知；继续执行流程并在最终报告中说明阶段 Toast 未启用即可。

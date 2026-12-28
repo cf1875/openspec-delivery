@@ -612,7 +612,13 @@ export async function runDelivery(deps) {
 
   // ---------- ④ 提交（release，确定性执行，不再启动子代理） ----------
   notify('③ Code Review 通过 → 开始提交代码到 ' + branch)
-  await progress({ stage: 'commit', reviewRound, review: summarizeReview(review) })
+  await progress({
+    stage: 'commit',
+    reviewRound,
+    review: summarizeReview(review),
+    // finalize 只接受经过本引擎独立审查通过的运行状态，防止手工工具调用绕过 review。
+    reviewPassed: true,
+  })
   let release
   try {
     release = await deps.finalize({ changeId, commitSubject })

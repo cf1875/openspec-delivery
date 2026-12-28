@@ -147,6 +147,43 @@ const jsonOutput = {
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 2) }],
 }
 
+/**
+ * 通过 DSH Approval service 绑定真实用户的一次性推送授权。
+ * @param {object} context 插件 Host 上下文
+ * @param {object} exec 当前 Host 工具执行上下文
+ * @param {object} target 推送目标摘要
+ * @returns {Promise<void>} 仅在用户审批结果为 allowed-once 时返回
+ * @throws {Error} 审批服务缺失、审批失败或用户拒绝时抛出门禁错误
+ */
+async function requirePushApproval(context, exec, target) {
+  const approval = getService(context, 'approval')
+  if (!approval || typeof approval.request !== 'function') {
+    throw new Error('APPROVAL_UNAVAILABLE：当前 DSH 未提供用户审批服务，拒绝执行 git push。')
+  }
+  if (!exec || !exec.agent) {
+    throw new Error('APPROVAL_UNAVAILABLE：推送必须由带有 DSH Agent 会话的工具调用发起。')
+  }
+  let outcome
+  try {
+    outcome = await approval.request({
+      agent: exec.agent,
+      toolName: 'openspec_delivery_push',
+      ...(exec.callId ? { callId: exec.callId } : {}),
+      reason: `推送 ${target.remote}/${target.branch} 的提交 ${String(target.commitHash || '').slice(0, 10)}`,
+      displayReason: {
+        en: `Push ${target.remote}/${target.branch} commit ${String(target.commitHash || '').slice(0, 10)}`,
+        zh: `推送 ${target.remote}/${target.branch} 的提交 ${String(target.commitHash || '').slice(0, 10)}`,
+      },
+      ...(exec.signal ? { signal: exec.signal } : {}),
+    })
+  } catch (error) {
+    throw new Error(`APPROVAL_FAILED：${error && error.message ? error.message : String(error)}`)
+  }
+  if (outcome !== 'allowed-once') {
+    throw new Error(`APPROVAL_REQUIRED：DSH 用户审批结果为 ${String(outcome || 'unavailable')}，拒绝执行 git push。`)
+  }
+}
+
 /** 创建插件工具集合；每个工具都复用同一份 lib.mjs 确定性实现与 DSH subagent 编排。 */
 function createTools(ctx, runtimeConfig) {
   const withConfig = (options = {}) => ({
@@ -281,16 +318,17 @@ function createTools(ctx, runtimeConfig) {
         confirmed: { type: 'boolean', required: true, description: 'Must be true only after an explicit user confirmation in the conversation.' },
       },
       output: jsonOutput,
-      async execute(args) {
+      async execute(args, exec) {
         const options = withConfig({ change: args.changeId })
+        const preview = pushArgsRun(options, runtimeConfig)
         if (args.confirmed !== true) {
-          const preview = pushArgsRun(options, runtimeConfig)
           const target = preview.workflowArgs
           const shortHash = typeof target.commitHash === 'string'
             ? target.commitHash.slice(0, 10)
             : String(target.commitHash ?? '')
           throw new Error(`CONFIRMATION_REQUIRED：目标为 ${target.remote}/${target.branch}，提交 ${shortHash}；请先向用户展示该摘要并取得明确推送确认，再传 confirmed=true。`)
         }
+        await requirePushApproval(ctx, exec, preview.workflowArgs)
         const { state } = loadRun(options, runtimeConfig)
         const notify = createPhaseNotifier({ ctx, runId: state.runId, changeId: state.changeId, log })
         if (state.status !== 'pushed') notify('已确认推送 → 正在推送分支 ' + state.branch)

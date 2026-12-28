@@ -513,6 +513,24 @@ function inspectArtifacts(state) {
 }
 
 /**
+ * 校验提交/推送前必须存在的独立审查通过凭据。
+ * reviewPassed 由 engine.mjs 在 reviewer verdict=pass 且 tasksRemaining=0 后写入，
+ * 不接受仅凭调用参数或持久状态 status 伪造的提交链路。
+ * @param {object} state 交付运行状态
+ */
+function assertReviewPassed(state) {
+  const engine = state && state.engine && typeof state.engine === 'object' ? state.engine : null;
+  const review = engine && engine.review && typeof engine.review === 'object' ? engine.review : null;
+  if (engine?.reviewPassed !== true || review?.verdict !== 'pass' || review?.tasksRemaining !== 0) {
+    throw new CliError(
+      'REVIEW_REQUIRED',
+      '当前运行没有可验证的独立 Code Review 通过记录；请先通过 openspec_delivery_run 完成 reviewer 审查，不能直接 finalize 或 push。',
+      { reviewPassed: engine?.reviewPassed === true, verdict: review?.verdict ?? null, tasksRemaining: review?.tasksRemaining ?? null },
+    );
+  }
+}
+
+/**
  * finalize：校验产物与任务勾选，提交工作树内全部改动；绝不 push。
  * @param {Record<string, string|boolean|undefined>} options
  */
@@ -522,6 +540,7 @@ export function finalizeRun(options, runtimeConfig) {
   const changeId = validateChangeId(String(options.change || '').trim());
   const state = loadState(stateRoot, changeId);
   const { dirty } = assertWorktreeState(state, ['prepared', 'committed', 'pushed']);
+  assertReviewPassed(state);
 
   if (state.status === 'committed' || state.status === 'pushed') {
     const head = runGit(state.worktreePath, ['rev-parse', 'HEAD']).stdout.trim();
@@ -621,6 +640,7 @@ export function pushRun(options, runtimeConfig) {
     throw new CliError('CONFIRMATION_REQUIRED', '推送需要用户确认：请先询问用户，确认后再显式传 --confirmed。');
   }
   const state = loadState(stateRoot, changeId);
+  assertReviewPassed(state);
   const { dirty } = assertWorktreeState(state, ['committed', 'pushed']);
   const head = runGit(state.worktreePath, ['rev-parse', 'HEAD']).stdout.trim();
   if (!state.commitHash || head !== state.commitHash) {
@@ -730,6 +750,7 @@ export function pushArgsRun(options, runtimeConfig) {
   const stateRoot = resolveStateRoot(options, config);
   const changeId = validateChangeId(String(options.change || '').trim());
   const state = loadState(stateRoot, changeId);
+  assertReviewPassed(state);
   if (state.status === 'pushed') {
     throw new CliError('ALREADY_PUSHED', `${changeId} 的分支已经推送过：${state.branch}`);
   }

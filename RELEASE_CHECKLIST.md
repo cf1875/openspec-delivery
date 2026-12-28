@@ -11,8 +11,8 @@
 - [x] `v0.3.0` tag 已推送（包含真实 provider/model 下拉目录修复）
 - [x] 插件已从 `E:\MyRepository\dsh-openspec-delivery` 安装到当前 DSH profile（`link:`）
 - [x] `npm pack --dry-run` 已通过
-- [ ] `0.5.0` 提交已推送到 `main`、tag `v0.5.0` 已推送
-- [ ] npm 包已发布（`npm view dsh-openspec-delivery version` 返回 `0.5.0`）
+- [ ] `0.5.1` 修正版提交已推送到 `main`、tag `v0.5.1` 已推送（`0.5.0` 已发布但遗漏 `cordis.patch.yml`，不可覆盖）
+- [ ] npm 包已发布（`npm view dsh-openspec-delivery version` 返回 `0.5.1`）
 - [ ] GitHub `dsh-plugin` topic 已添加
 - [ ] GitHub Release 已发布
 - [ ] `awesome-dsh-plugin` catalog PR 已提交并合并

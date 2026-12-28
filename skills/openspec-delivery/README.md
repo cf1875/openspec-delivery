@@ -58,8 +58,8 @@
 
 1. 用 `openspec_delivery_prepare` 在 `$DSH_HOME\storages\openspec-delivery\runs\<changeId>.json` 记状态，建**独立 worktree + 新分支**（默认 `feat/<changeId>`），不碰主工作区；
 2. 调用 `openspec_delivery_run`，插件 Host 端用 DSH subagent 依次跑：planner 写 OpenSpec 文档（不写业务代码）→ developer 按文档实现、跑测试、逐条勾选 `tasks.md` → reviewer 独立只读审查并实际跑验证；失败时带着问题清单退回 developer 修复，再复审（最多返工 `maxReviewRounds` 次）；
-3. review 通过后由插件直接调用确定性 `finalize` 提交到功能分支（**不会 push**），然后在会话里告诉你分支、提交、审查结果；
-4. **你明确同意推送**之后，才用 `openspec_delivery_push`（`confirmed: true`）推远端；之后会再次确认 `status: pushed`。
+3. review 通过后由插件直接调用确定性 `finalize` 提交到功能分支（**不会 push**），然后在会话里告诉你分支、提交、审查结果；手工 finalize 也必须具备本次 reviewer 的通过记录，不能绕过独立审查；
+4. **你明确同意推送**之后，才用 `openspec_delivery_push`（`confirmed: true`）推远端；Host 工具还会调用 DSH Approval service 请求一次性用户审批，两个门禁都通过后才执行；之后会再次确认 `status: pushed`。
 
 默认会**问到用户**的地方只有：推送确认。需求不明确时，流程会让 planner 把假设写进 `design.md`，并把需要确认的问题放在返回值 `openQuestions` 里，不会在无人值守的流程里停下来等。
 
@@ -74,8 +74,8 @@
    ├─ fail → developer 修复 → 再 review
    └─ pass → ④ 提交
 ④ 提交到功能分支（不 push）
-   └─ finalize（插件直接执行，不再启动 release 子代理）：校验产物 + tasks 全部 [x] + 单行 Conventional Commit
-⑤ 用户确认 → 推送 → 完成（openspec_delivery_push 直接执行）
+   └─ finalize（插件直接执行，不再启动 release 子代理）：校验 reviewer 通过记录 + 产物 + tasks 全部 [x] + 单行 Conventional Commit
+⑤ 用户确认 + DSH 一次性审批 → 推送 → 完成（openspec_delivery_push 执行）
 ```
 
 子代理与引擎的契约：
@@ -88,9 +88,10 @@
 `cli.mjs finalize` 的确定性检查（不通过就不提交）：
 
 - `openspec/changes/<changeId>/` 下必须有 `.openspec.yaml`、`proposal.md`、`design.md`、`tasks.md`、至少一份 `specs/**/spec.md`；
+- 运行状态必须包含本插件 reviewer 写入的 `reviewPassed: true`、`review.verdict=pass` 与 `review.tasksRemaining=0`；直接手工 finalize 或伪造 `confirmed` 不能绕过该门禁；
 - `tasks.md` 里不能有未勾选的 `- [ ]` 任务，复选框格式必须是 `- [x] …`（不是 `- [X]` 等）；
 - 本次必须有实际改动；commit message 必须是单行 Conventional Commit、不能带正文/引号/反引号/`$`；本仓库记忆要求禁止 Co-Authored-By；
-- `push` 必须带 `--confirmed`；只能推功能分支，不 force push、不合并基准分支、不推主分支、不归档 OpenSpec change。
+- CLI `push` 必须带 `--confirmed`；Host `openspec_delivery_push` 还必须获得 DSH Approval service 的 `allowed-once`；只能推功能分支，不 force push、不合并基准分支、不推主分支、不归档 OpenSpec change。
 
 Review 门禁：reviewer 返回 `verdict`、`issues`、`checks`、`tasksRemaining`；引擎只有当 `verdict=pass`、没有 critical/high、`tasksRemaining=0` 时才允许进入提交。达到返工上限后停在 `needs-human`，不提交、不推送，把问题与 worktree 交给人处理。
 

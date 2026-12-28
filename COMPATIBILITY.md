@@ -10,10 +10,11 @@
 - Local DSH profile installation: enabled successfully from a linked directory;
 - Client settings page: `settings.section` and `settings.section.icon` registrations observed in the live slot tree as `openspec-delivery`;
 - `npm pack --dry-run`: passed; runtime (`index.js`, `client.js`, skill modules, CLI), locale, icon and license files are included.
+- `npm pack --dry-run` 修正版还必须显式包含 `cordis.patch.yml`；Host push 需要 DSH Approval service 的一次性用户审批，finalize / push 需要 reviewer 通过记录。
 
 ## Not yet verified
 
-- Clean-profile installation from a published npm tarball;
+- Clean-profile installation from the published `0.5.1` npm tarball;
 - Real end-to-end subagent delivery through a new Session (planner / developer / reviewer with real models);
 - Live `workflow/phase` delivery to `dsh-pharos` after reloading the updated plugin;
 - Plugin Manager visual rendering in English and Chinese;

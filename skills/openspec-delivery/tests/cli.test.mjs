@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { recordEngineState } from '../lib.mjs';
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(SKILL_DIR, 'cli.mjs');
@@ -112,6 +113,15 @@ test('recordEngineState 只更新 engine 进度，不影响 status 与 finalize 
 test('finalize 拒绝未勾选的 tasks.md', () => {
   const { json } = runCli(['status', '--change', 'demo-change', '--state-dir', stateDir, '--config', CONFIG]);
   const wt = json.worktreePath;
+  const beforeReview = runCli(['finalize', '--change', 'demo-change', '--state-dir', stateDir, '--config', CONFIG]);
+  assert.equal(beforeReview.status, 1);
+  assert.equal(beforeReview.json.error.code, 'REVIEW_REQUIRED');
+  recordEngineState({ change: 'demo-change', 'state-dir': stateDir, config: CONFIG }, undefined, {
+    status: 'running',
+    stage: 'commit',
+    reviewPassed: true,
+    review: { verdict: 'pass', tasksRemaining: 0 },
+  });
   const changeDir = path.join(wt, 'openspec', 'changes', 'demo-change');
   write(path.join(changeDir, '.openspec.yaml'), 'schema: spec-driven\ncreated: 2026-12-23\n');
   write(path.join(changeDir, 'proposal.md'), '## Why\n\n演示需求。\n');
