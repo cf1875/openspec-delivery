@@ -1,6 +1,6 @@
 {
   "name": "dsh-openspec-delivery",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Configurable OpenSpec plan, development, independent review and Git delivery workflow for DeepSeek Harness.",
   "private": false,
   "author": {
@@ -29,15 +29,15 @@
   ],
   "type": "module",
   "scripts": {
-    "test": "node --test skills/openspec-delivery/tests/cli.test.mjs skills/openspec-delivery/tests/engine.test.mjs skills/openspec-delivery/tests/runner.test.mjs"
+    "test": "node --test",
+    "test:host": "node --test runtime/tests/host.smoke.mjs"
   },
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
-    "./icon": "./icon.svg",
-    "./skills/*": "./skills/*"
+    "./icon": "./icon.svg"
   },
   "files": [
     "index.js",
@@ -45,7 +45,9 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "skills/openspec-delivery",
+    "runtime/*.mjs",
+    "runtime/config.json",
+    "runtime/README.md",
     "README.md",
     "PUBLISHING.md",
     "CHANGELOG.md",
@@ -72,6 +74,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-settings",
+        "@deepseek-ai/dsh-client-ui-model-selection",
         "@deepseek-ai/dsh-client-ui-settings-general",
         "@deepseek-ai/dsh-client-ui-slots",
         "@deepseek-ai/dsh-client-ui-react"

@@ -47,7 +47,7 @@ export function extractOutputText(output) {
  * @param {object} options.parent 调用工具的 DSH Agent（`exec.agent`），作为子代理的父级
  * @param {string} [options.backendName] DSH subagent 后端名称，默认 `spawn`
  * @param {(message: string) => void} [options.log] 诊断日志
- * @returns {(request: {label: string, prompt: string, provider: string, model: string, signal?: AbortSignal}) => Promise<{ok: boolean, stopReason: string, text: string, diagnostic: string, childId: string|null, name: string|null}>}
+ * @returns {(request: {label: string, prompt: string, provider: string, model: string, reasoningEffort?: string, signal?: AbortSignal}) => Promise<{ok: boolean, stopReason: string, text: string, diagnostic: string, childId: string|null, name: string|null}>}
  */
 export function createSubagentRunner({ ctx, parent, backendName = DEFAULT_SUBAGENT_BACKEND, log = () => {} }) {
   if (!parent || typeof parent !== 'object') {
@@ -55,7 +55,7 @@ export function createSubagentRunner({ ctx, parent, backendName = DEFAULT_SUBAGE
   }
   const backend = typeof backendName === 'string' && backendName.trim() !== '' ? backendName.trim() : DEFAULT_SUBAGENT_BACKEND
 
-  return async function spawnAgent({ label, prompt, provider, model, signal }) {
+  return async function spawnAgent({ label, prompt, provider, model, reasoningEffort, signal }) {
     const subagents = getService(ctx, 'subagents')
     if (!subagents || typeof subagents.startActivation !== 'function') {
       throw new Error('当前 DSH 没有提供 subagents 服务（需要 DSH >= 0.4.0-rc.1 且 profile 启用了 subagent 支持）。无法启动阶段子代理。')
@@ -68,7 +68,8 @@ export function createSubagentRunner({ ctx, parent, backendName = DEFAULT_SUBAGE
       label,
       prompt: [{ type: 'text', text: prompt }],
       parent,
-      agentOptions: { provider, model },
+      // DSH 会先展开父会话选项；同模型必须显式覆盖为 undefined，才能使用模型默认档位。
+      agentOptions: { provider, model, reasoningEffort: reasoningEffort || undefined },
       signal: signal ?? new AbortController().signal,
       delivery: 'caller',
     })

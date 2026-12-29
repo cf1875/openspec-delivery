@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OpenSpec delivery",
-    "description": "In a new DSH Session, enter /openspec-delivery <requirement> or ask in natural language to run a configurable plan → development → independent review → commit pipeline. The plugin ships its own DSH subagent orchestration and uses each stage's configured provider/model without the native workflow tool. The run stops after commit and asks before push; it never auto-merges or archives. Use the status tool to inspect a run. Phase notifications reuse dsh-pharos when available."
+    "description": "Enter /openspec-delivery <requirement> or ask the assistant to use OpenSpec delivery. Choose a model and reasoning effort for planning, development and independent review. After review passes, the plugin commits to a separate feature branch and waits for confirmation before pushing. It never merges or archives automatically. Optional stage notifications use dsh-pharos."
   }
 }

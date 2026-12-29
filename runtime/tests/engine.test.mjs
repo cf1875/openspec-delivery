@@ -143,6 +143,7 @@ test('主流程：方案 → 开发 → 独立 review → 确定性提交 → �
   assert.equal(calls[1].model, 'deepseek-flash');
   assert.equal(calls[2].provider, 'feishu');
   assert.equal(calls[2].model, 'gpt-6.3-astra');
+  assert.ok(calls.every((call) => !Object.hasOwn(call, 'reasoningEffort')), '旧状态不覆盖模型默认值');
   assert.match(calls[0].prompt, /<requirement>/);
   assert.equal(calls.every((call) => call.signal === undefined), true, '未提供 signal 时原样传 undefined');
   assert.deepEqual(phases, [
@@ -173,7 +174,12 @@ test('review 首轮失败后退回开发修复，再复审通过', async () => {
     'openspec-delivery:developer-fix-1': devOk,
     'openspec-delivery:reviewer-2': reviewPass,
   };
-  const { result, phases, calls, finalized } = await runWith(responses);
+  const models = baseRun().models;
+  models.planner.reasoningEffort = 'max';
+  models.developer.reasoningEffort = 'high';
+  models.reviewer.reasoningEffort = 'xhigh';
+  const { result, phases, calls, finalized } = await runWith(responses, { models });
+  assert.deepEqual(calls.map((call) => call.reasoningEffort), ['max', 'high', 'xhigh', 'high', 'xhigh']);
   assert.equal(result.status, 'ready-to-push');
   assert.equal(result.reviewRounds, 2);
   assert.deepEqual(calls.map((call) => call.label), [
@@ -365,6 +371,9 @@ test('子代理启动抛错时按阶段 failed 返回', async () => {
 });
 
 test('缺少必填运行参数或模型路由时直接抛错', async () => {
+  const models = baseRun().models;
+  models.reviewer.reasoningEffort = { high: 'high' };
+  await assert.rejects(() => runWith({}, { models }), /models\.reviewer\.reasoningEffort/);
   await assert.rejects(() => runDelivery({ run: baseRun({ worktreePath: '' }), spawnAgent: async () => ({}), finalize: async () => ({ ok: true }) }), /worktreePath/);
   await assert.rejects(() => runDelivery({
     run: baseRun({ models: { planner: { provider: 'feishu' }, developer: { provider: 'a', model: 'b' }, reviewer: { provider: 'a', model: 'b' } } }),

@@ -6,7 +6,7 @@
  *   → 确定性 finalize（提交到功能分支）→ 停在 ready-to-push，等待用户确认后由 push 工具推送。
  *
  * 引擎本身不导入任何 DSH 模块，所有外部能力通过依赖注入完成，便于单元测试：
- *   - spawnAgent({ stage, role, label, prompt, provider, model, signal })
+ *   - spawnAgent({ stage, role, label, prompt, provider, model, reasoningEffort?, signal })
  *       由 runner.mjs 用 DSH `ctx.subagents.startActivation` 实现，返回最终文本；
  *   - notify(title)            由 notify.mjs 发送 dsh-pharos 订阅的 workflow/phase 事件；
  *   - finalize({ changeId, commitSubject })  由 Host 工具调用 lib.mjs 的 finalizeRun；
@@ -257,6 +257,11 @@ function requireRoute(route, field) {
   if (!route || typeof route.provider !== 'string' || route.provider.trim() === '' || typeof route.model !== 'string' || route.model.trim() === '') {
     throw new Error('runDelivery.' + field + ' 必须包含非空的 provider 与 model。')
   }
+  if (route.reasoningEffort != null && typeof route.reasoningEffort !== 'string') {
+    throw new Error('runDelivery.' + field + '.reasoningEffort 必须是字符串。')
+  }
+  const reasoningEffort = route.reasoningEffort?.trim()
+  return { provider: route.provider.trim(), model: route.model.trim(), ...(reasoningEffort ? { reasoningEffort } : {}) }
 }
 
 /**
@@ -280,8 +285,8 @@ export async function runDelivery(deps) {
   const branch = requireText(run.branch, 'branch')
   const baseSha = requireText(run.baseSha, 'baseSha')
   const today = requireText(run.today, 'today')
-  const models = run.models && typeof run.models === 'object' ? run.models : {}
-  for (const role of ['planner', 'developer', 'reviewer']) requireRoute(models[role], 'models.' + role)
+  const models = {}
+  for (const role of ['planner', 'developer', 'reviewer']) models[role] = requireRoute(run.models?.[role], 'models.' + role)
   const maxReviewRounds = run.maxReviewRounds === undefined ? DEFAULT_MAX_REVIEW_ROUNDS : run.maxReviewRounds
   if (!Number.isInteger(maxReviewRounds) || maxReviewRounds < 0 || maxReviewRounds > MAX_REVIEW_ROUNDS_LIMIT) {
     throw new Error('maxReviewRounds 必须是 0-' + MAX_REVIEW_ROUNDS_LIMIT + ' 的整数。')
@@ -332,8 +337,7 @@ export async function runDelivery(deps) {
         role,
         label,
         prompt,
-        provider: route.provider.trim(),
-        model: route.model.trim(),
+        ...route,
         signal,
       })
     } catch (error) {

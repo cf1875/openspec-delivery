@@ -1,20 +1,20 @@
 # Compatibility and verification
 
-## Verified locally
+## Verified locally for 0.6.0 (unreleased)
 
 - DSH runtime: `0.4.0-rc.1`;
-- Host Config schema: loaded and inspectable; `subagentProvider` defaults to `spawn`;
-- Host Config forms: model/Git fields marked volatile and available to the DSH Settings service;
-- Host tools: registered in the active profile, including `openspec_delivery_run`;
-- Plugin-owned orchestration: unit tests cover planner → developer → reviewer fix loop → deterministic finalize, subagent model routing, JSON result parsing, abort/failure branches and progress persistence (`node --test`, 30 passed);
-- Local DSH profile installation: enabled successfully from a linked directory;
-- Client settings page: `settings.section` and `settings.section.icon` registrations observed in the live slot tree as `openspec-delivery`;
-- `npm pack --dry-run`: passed; runtime (`index.js`, `client.js`, skill modules, CLI), locale, icon and license files are included.
-- `npm pack --dry-run` 修正版还必须显式包含 `cordis.patch.yml`；Host push 需要 DSH Approval service 的一次性用户审批，finalize / push 需要 reviewer 通过记录。
+- Host smoke tests with the shipped Schemastery and `defineTool` implementations: native command forwarding, no skill registration, seven tools, volatile model settings and cleanup. The tests use an isolated registry, not a live installation.
+- `npm test` covers the settings data interface, per-stage reasoning IDs, defaults, run snapshots, fixes and re-review, CLI operations in temporary repositories, Git gates and notification adapters.
+- `npm pack --dry-run`: includes the Host and Client, `cordis.patch.yml`, `runtime/` modules and CLI configuration, locale, icon and license. No skill or test files are shipped.
+
+## Upgrade from 0.5.x
+
+- Use `/openspec-delivery` in a profile with DSH `commands`, or request OpenSpec delivery in natural language. No bundled skill is needed. Scripts calling the CLI directly should use `runtime/cli.mjs`.
+- Existing profiles and prepared runs without `reasoningEffort` remain valid. New choices are captured at prepare time. The setting is the DSH effort ID, not its provider-specific API spelling.
 
 ## Not yet verified
 
-- Clean-profile installation from the published `0.5.1` npm tarball;
+- Clean-profile installation and upgrade from `0.5.1` to `0.6.0`;
 - Real end-to-end subagent delivery through a new Session (planner / developer / reviewer with real models);
 - Live `workflow/phase` delivery to `dsh-pharos` after reloading the updated plugin;
 - Plugin Manager visual rendering in English and Chinese;

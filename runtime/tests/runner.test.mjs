@@ -56,11 +56,25 @@ test('runner 用 spawn 后端与阶段 provider/model 启动子代理并返回�
   assert.equal(spec.label, 'openspec-delivery:planner');
   assert.deepEqual(spec.prompt, [{ type: 'text', text: '请写方案' }]);
   assert.equal(spec.parent, parent);
-  assert.deepEqual(spec.agentOptions, { provider: 'feishu', model: 'gpt-6.3-astra' });
+  assert.deepEqual(spec.agentOptions, { provider: 'feishu', model: 'gpt-6.3-astra', reasoningEffort: undefined });
   assert.equal(spec.delivery, 'caller');
   assert.equal(spec.signal, controller.signal);
   assert.deepEqual(result, { ok: true, stopReason: 'completed', text: '结果文本', diagnostic: '', childId: 'child-session-1', name: 'agent-1' });
   assert.equal(activation.calls.dispose, 1, '结果取得后应释放 activation');
+});
+
+test('runner 将非空推理级别原样传给 agentOptions，显式 off 不同于模型默认值', async () => {
+  const routes = [];
+  const spawnAgent = createSubagentRunner({
+    ctx: { subagents: { startActivation: async ({ agentOptions }) => { routes.push(agentOptions); return fakeActivation(); } } },
+    parent: { id: 'p' },
+  });
+  const route = { provider: 'custom', model: 'demo' };
+  for (const reasoningEffort of ['max', 'off', '']) {
+    await spawnAgent({ ...route, reasoningEffort, label: 'stage', prompt: 'task' });
+  }
+  const parent = { ...route, reasoningEffort: 'high' };
+  assert.deepEqual(routes.map((child) => ({ ...parent, ...child }).reasoningEffort), ['max', 'off', undefined]);
 });
 
 test('runner 在子代理异常结束或释放失败时仍返回结构结果', async () => {

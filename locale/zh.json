@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OpenSpec 交付",
-    "description": "在新的 DSH 会话中输入 /openspec-delivery <需求> 或直接用自然语言提出需求，即可运行可配置的方案→开发→独立审查→提交流程。插件自带 DSH subagent 阶段编排，按阶段使用配置的 provider/model，不依赖 DSH 原生 workflow 工具。完成 commit 后流程会停下并询问是否 push；不会自动 merge 或归档，可用 status 工具查看运行状态。阶段通知复用 dsh-pharos（可选）。"
+    "description": "输入 /openspec-delivery <需求>，或请助手使用 OpenSpec 交付插件。可分别设置方案、开发和独立审查的模型与推理级别。审查通过后提交到独立功能分支，推送前等待确认，不自动合并或归档。可选用 dsh-pharos 接收阶段通知。"
   }
 }

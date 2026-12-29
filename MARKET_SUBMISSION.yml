@@ -1,5 +1,3 @@
-# Copy this file to awesome-dsh-plugin/data/plugins/cf1875__openspec-delivery.yml
-# when opening the catalog pull request.
 url: https://github.com/cf1875/openspec-delivery
 name: cf1875/openspec-delivery
 category: workflow

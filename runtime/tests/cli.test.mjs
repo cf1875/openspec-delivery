@@ -4,7 +4,6 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
@@ -12,11 +11,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { recordEngineState } from '../lib.mjs';
+import { readConfig, recordEngineState, validateCommitSubject } from '../lib.mjs';
 
-const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLI = path.join(SKILL_DIR, 'cli.mjs');
-const CONFIG = path.join(SKILL_DIR, 'config.json');
+const RUNTIME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CLI = path.join(RUNTIME_DIR, 'cli.mjs');
+const CONFIG = path.join(RUNTIME_DIR, 'config.json');
 
 function git(cwd, args, opts = {}) {
   const result = spawnSync('git', args, {
@@ -95,8 +94,28 @@ test('prepare 建独立 worktree/新分支且不改主工作区', () => {
   assert.equal(git(remote, ['for-each-ref', '--format=%(refname)', 'refs/heads']), '', 'prepare 不应推送');
 });
 
-test('recordEngineState 只更新 engine 进度，不影响 status 与 finalize 门禁', async () => {
-  const { recordEngineState } = await import(pathToFileURL(path.join(SKILL_DIR, 'lib.mjs')).href);
+test('prepare 快照保存档位 ID；修改配置不影响已准备的运行', () => {
+  const config = readConfig(CONFIG);
+  config.models.planner.reasoningEffort = ' max ';
+  config.models.developer.reasoningEffort = 'off';
+  config.models.reviewer.reasoningEffort = ' ';
+  const file = path.join(temp, 'model-settings.json');
+  write(file, JSON.stringify(config));
+  const args = ['--change', 'effort-check', '--state-dir', stateDir, '--config', file];
+  const result = runCli(['prepare', ...args, '--repo', repo, '--requirement', '测试配置快照。']);
+  assert.equal(result.status, 0, result.stdout);
+  const { models } = result.json.workflowArgs;
+  assert.equal(models.planner.reasoningEffort, 'max');
+  assert.equal(models.developer.reasoningEffort, 'off');
+  assert.ok(!Object.hasOwn(models.reviewer, 'reasoningEffort'));
+  config.models.planner.reasoningEffort = 'low';
+  write(file, JSON.stringify(config));
+  assert.deepEqual(runCli(['status', ...args]).json.models, models);
+  config.models.planner.reasoningEffort = 1;
+  assert.throws(() => readConfig(config), /models\.planner\.reasoningEffort/);
+});
+
+test('recordEngineState 只更新 engine 进度，不影响 status 与 finalize 门禁', () => {
   const options = { change: 'demo-change', 'state-dir': stateDir, config: CONFIG };
   const engine = recordEngineState(options, undefined, { status: 'running', stage: 'review', reviewRound: 1 });
   assert.equal(engine.status, 'running');
@@ -233,8 +252,7 @@ test('prepare 兼容没有 config.yaml 的 openspec 仓库，仍拒绝完全未�
   assert.equal(fail.json.error.code, 'OPENSPEC_NOT_INITIALIZED');
 });
 
-test('commit subject 校验：单行、Conventional Commit、无 shell 危险字符', async () => {
-  const { validateCommitSubject } = await import(pathToFileURL(path.join(SKILL_DIR, 'lib.mjs')).href);
+test('commit subject 校验：单行、Conventional Commit、无 shell 危险字符', () => {
   assert.equal(validateCommitSubject('feat: 支持角色管理'), 'feat: 支持角色管理');
   assert.throws(() => validateCommitSubject('feat: x\nbody'), /单行/);
   assert.throws(() => validateCommitSubject('随便写'), /Conventional Commit/);

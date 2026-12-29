@@ -5,7 +5,7 @@
  *   1. prepare —— 从主仓库 HEAD 建独立 worktree 与新分支，写运行状态；
  *   2. finalize —— 校验 OpenSpec 产物和任务勾选，提交全部改动（不 push）；
  *   3. push —— 仅当用户确认后，把已审查通过的提交推到远端；
- *   4. status / push-args —— 给 skill、推送阶段与状态通知读取运行状态；
+ *   4. status / push-args —— 读取运行状态与推送目标；
  *   5. recordEngineState —— 插件 subagent 编排引擎（engine.mjs）把阶段进度写入运行状态。
  *
  * 约定：所有命令只把机器可读 JSON 写到 stdout；失败也输出 `{ ok: false, error }`。
@@ -28,12 +28,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** 当前 skill 的资源根目录（用户级 `~/.dsh/skills/openspec-delivery`）。 */
-export const SKILL_DIR = path.dirname(fileURLToPath(import.meta.url));
-/** 本 CLI 的绝对路径；会写进工作流参数，供子 agent 原样调用。 */
-export const CLI_PATH = path.join(SKILL_DIR, 'cli.mjs');
+const RUNTIME_DIR = path.dirname(fileURLToPath(import.meta.url));
+/** 本 CLI 的绝对路径。 */
+export const CLI_PATH = path.join(RUNTIME_DIR, 'cli.mjs');
 /** 默认配置路径。 */
-export const CONFIG_PATH = path.join(SKILL_DIR, 'config.json');
+export const CONFIG_PATH = path.join(RUNTIME_DIR, 'config.json');
 
 /** 合法的 OpenSpec change id：小写字母、数字与连字符，首尾不能是连字符。 */
 const CHANGE_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,58}[a-z0-9])?$/;
@@ -106,7 +105,14 @@ function normalizeConfig(parsed, configPath) {
       || typeof route.model !== 'string' || route.model.trim() === '') {
       throw new CliError('CONFIG_INVALID', `models.${role} 必须同时配置非空的 provider 与 model。`);
     }
-    normalizedModels[role] = { provider: route.provider.trim(), model: route.model.trim() };
+    if (route.reasoningEffort != null && typeof route.reasoningEffort !== 'string') {
+      throw new CliError('CONFIG_INVALID', `models.${role}.reasoningEffort 必须是推理档位 ID 或空字符串。`);
+    }
+    const reasoningEffort = route.reasoningEffort?.trim();
+    normalizedModels[role] = {
+      provider: route.provider.trim(), model: route.model.trim(),
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+    };
   }
   const git = input.git && typeof input.git === 'object' && input.git !== null ? input.git : {};
   const maxReviewRounds = input.maxReviewRounds === undefined ? 2 : input.maxReviewRounds;
@@ -120,7 +126,7 @@ function normalizeConfig(parsed, configPath) {
     git: {
       remote: typeof git.remote === 'string' && git.remote.trim() ? git.remote.trim() : 'origin',
       baseBranch: typeof git.baseBranch === 'string' ? git.baseBranch.trim() : '',
-      branchPrefix: typeof git.branchPrefix === 'string' ? git.branchPrefix : 'feat/',
+      branchPrefix: typeof git.branchPrefix === 'string' ? git.branchPrefix.trim() : 'feat/',
       worktreeRoot: typeof git.worktreeRoot === 'string' ? git.worktreeRoot.trim() : '',
     },
     maxReviewRounds,
@@ -441,7 +447,6 @@ export function prepareRun(options, runtimeConfig) {
     models: config.models,
     maxReviewRounds: config.maxReviewRounds,
     cliPath: CLI_PATH,
-    skillDir: SKILL_DIR,
     stateDir: stateRoot,
     configPath: config.configPath,
     linkedNodeModules,
@@ -701,7 +706,7 @@ export function statusRun(options, runtimeConfig) {
   const result = { ok: true, ...state };
   delete result.requirement;
   result.requirementPreview = typeof state.requirement === 'string' ? state.requirement.slice(0, 180) : '';
-  // 把编排引擎的最新进度提升到顶层，方便 skill 与 agent 直接判断流程停在哪一步。
+  // 把编排引擎的最新进度提升到顶层，方便直接判断流程停在哪一步。
   result.engineStatus = state.engine && typeof state.engine === 'object' ? (state.engine.status ?? null) : null;
   result.stage = state.engine && typeof state.engine === 'object' ? (state.engine.stage ?? null) : null;
   if (existsSync(state.worktreePath)) {
@@ -758,7 +763,7 @@ export function pushArgsRun(options, runtimeConfig) {
     throw new CliError('NOT_COMMITTED', `当前状态为 ${state.status}，只有已提交且等待推送的变更才能生成 push 参数。`);
   }
   if (!state.commitHash) throw new CliError('STATE_CORRUPT', '运行状态缺少 commitHash。');
-  const operator = config.models.developer;
+  const operator = state.models?.developer ?? config.models.developer;
   return {
     ok: true,
     changeId,
@@ -772,7 +777,6 @@ export function pushArgsRun(options, runtimeConfig) {
       commitHash: state.commitHash,
       commitSubject: state.commitSubject,
       cliPath: CLI_PATH,
-      skillDir: SKILL_DIR,
       stateDir: stateRoot,
       configPath: config.configPath,
       operator,

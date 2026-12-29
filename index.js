@@ -3,31 +3,25 @@
  *
  * DSH 0.3.0-rc.3 起移除了原生 workflow 工具，插件改为自己实现阶段编排：
  * Host 端的 engine.mjs 通过 DSH `ctx.subagents.startActivation()` 按阶段启动
- * 子代理（每个阶段读取配置的 provider/model），完成后由 lib.mjs 做确定性
+ * 子代理（每个阶段读取配置的模型和推理级别），完成后由 lib.mjs 做确定性
  * finalize；阶段提醒仍以 workflow/phase 事件交给 dsh-pharos，不重复实现通知。
  */
-import { readFileSync } from 'node:fs'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { randomUUID } from 'node:crypto'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { runDelivery } from './skills/openspec-delivery/engine.mjs'
-import { createPhaseNotifier } from './skills/openspec-delivery/notify.mjs'
-import { createSubagentRunner } from './skills/openspec-delivery/runner.mjs'
+import { runDelivery } from './runtime/engine.mjs'
+import { createPhaseNotifier } from './runtime/notify.mjs'
+import { createSubagentRunner } from './runtime/runner.mjs'
 import {
   finalizeRun,
   loadRun,
   prepareRun,
   pushArgsRun,
   pushRun,
+  readConfig,
   recordEngineState,
   statusRun,
-} from './skills/openspec-delivery/lib.mjs'
-
-/** 插件包根目录，用于定位内置 skill 和 CLI 资源。 */
-const PACKAGE_DIR = path.dirname(fileURLToPath(import.meta.url))
-/** 内置 skill 目录，作为 skill 资源基准路径暴露给模型。 */
-const SKILL_DIR = path.join(PACKAGE_DIR, 'skills', 'openspec-delivery')
+} from './runtime/lib.mjs'
 
 /** 当前原型的默认三阶段模型。 */
 const DEFAULT_MODELS = {
@@ -44,22 +38,22 @@ const DEFAULT_GIT = {
   worktreeRoot: '',
 }
 
+function routeSchema(role, title) {
+  const defaults = DEFAULT_MODELS[role]
+  return z.object({
+    provider: z.string().default(defaults.provider).description(`${title}的模型提供方。`),
+    model: z.string().default(defaults.model).description(`${title}的模型 ID。`),
+    reasoningEffort: z.string().default('').description('设置 → 模型中的推理档位 ID；留空使用模型默认值。'),
+  }).default(defaults).description(`${title}的模型与推理级别。`)
+}
+
 /** DSH Loader 使用的插件配置 schema。 */
 export const Config = z.object({
   models: z.object({
-    planner: z.object({
-      provider: z.string().default(DEFAULT_MODELS.planner.provider).description('方案阶段使用的模型 provider，例如 feishu。'),
-      model: z.string().default(DEFAULT_MODELS.planner.model).description('方案阶段使用的模型 ID，例如 gpt-6-astra。'),
-    }).default(DEFAULT_MODELS.planner).description('OpenSpec 方案阶段的模型路由。'),
-    developer: z.object({
-      provider: z.string().default(DEFAULT_MODELS.developer.provider).description('开发阶段使用的模型 provider，例如 feishu。'),
-      model: z.string().default(DEFAULT_MODELS.developer.model).description('开发阶段使用的模型 ID，例如 deepseek-flash。'),
-    }).default(DEFAULT_MODELS.developer).description('OpenSpec 开发与 review 返工阶段的模型路由。'),
-    reviewer: z.object({
-      provider: z.string().default(DEFAULT_MODELS.reviewer.provider).description('独立 Code Review 阶段使用的模型 provider，例如 feishu。'),
-      model: z.string().default(DEFAULT_MODELS.reviewer.model).description('独立 Code Review 阶段使用的模型 ID，例如 gpt-6.3-astra。'),
-    }).default(DEFAULT_MODELS.reviewer).description('独立 Code Review 阶段的模型路由。'),
-  }).default(DEFAULT_MODELS).volatile().description('方案、开发、独立审查三个阶段的模型配置；每个阶段通过 DSH subagent 的 provider/model 路由执行。'),
+    planner: routeSchema('planner', '方案阶段'),
+    developer: routeSchema('developer', '开发与返工阶段'),
+    reviewer: routeSchema('reviewer', '独立审查阶段'),
+  }).default(DEFAULT_MODELS).volatile().description('方案、开发和独立审查阶段的模型配置。'),
   subagentProvider: z.string().default('spawn').volatile().description('执行各阶段子代理的 DSH subagent 后端名称；默认 spawn（subagent-spawn-in-process）。'),
   git: z.object({
     remote: z.string().default(DEFAULT_GIT.remote).description('Git 远端名称；默认 origin。'),
@@ -76,32 +70,17 @@ export const Config = z.object({
 function normalizeConfig(raw = {}) {
   const source = unwrapVolatile(raw)
   const models = source.models && typeof source.models === 'object' ? source.models : {}
-  const git = source.git && typeof source.git === 'object' ? source.git : {}
   const route = (role) => ({
     provider: nonEmpty(models[role]?.provider, DEFAULT_MODELS[role].provider),
     model: nonEmpty(models[role]?.model, DEFAULT_MODELS[role].model),
+    reasoningEffort: models[role]?.reasoningEffort,
   })
-  const maxReviewRounds = source.maxReviewRounds === undefined ? 2 : source.maxReviewRounds
-  if (!Number.isInteger(maxReviewRounds) || maxReviewRounds < 0 || maxReviewRounds > 5) {
-    throw new Error('maxReviewRounds 必须是 0-5 的整数。')
-  }
   return {
-    configPath: null,
-    stateDir: nonEmpty(git.stateDir ?? raw.stateDir, ''),
+    ...readConfig({
+      ...source,
+      models: { planner: route('planner'), developer: route('developer'), reviewer: route('reviewer') },
+    }),
     subagentProvider: nonEmpty(source.subagentProvider, 'spawn'),
-    models: {
-      planner: route('planner'),
-      developer: route('developer'),
-      reviewer: route('reviewer'),
-    },
-    git: {
-      remote: nonEmpty(git.remote, DEFAULT_GIT.remote),
-      baseBranch: stringValue(git.baseBranch),
-      branchPrefix: stringValue(git.branchPrefix, DEFAULT_GIT.branchPrefix),
-      worktreeRoot: stringValue(git.worktreeRoot),
-    },
-    maxReviewRounds,
-    linkNodeModules: source.linkNodeModules !== false,
   }
 }
 
@@ -116,17 +95,6 @@ function unwrapVolatile(value) {
 /** 读取非空字符串配置，空值回退默认值。 */
 function nonEmpty(value, fallback) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : fallback
-}
-
-/** 读取字符串配置；允许空字符串表示自动选择。 */
-function stringValue(value, fallback = '') {
-  return typeof value === 'string' ? value.trim() : fallback
-}
-
-/** 从内置 SKILL.md 中去掉 frontmatter，保留模型实际需要的说明正文。 */
-function readSkillContent() {
-  const source = readFileSync(path.join(SKILL_DIR, 'SKILL.md'), 'utf8')
-  return source.replace(/^---\s*[\s\S]*?\s*---\s*/, '').trim()
 }
 
 /** 获取可选的 Cordis Service，缺失时返回 undefined，避免插件硬依赖额外能力。 */
@@ -185,11 +153,9 @@ async function requirePushApproval(context, exec, target) {
 }
 
 /** 创建插件工具集合；每个工具都复用同一份 lib.mjs 确定性实现与 DSH subagent 编排。 */
-function createTools(ctx, runtimeConfig) {
-  const withConfig = (options = {}) => ({
-    ...options,
-    ...(runtimeConfig.stateDir ? { 'state-dir': runtimeConfig.stateDir } : {}),
-  })
+function createTools(ctx, rawConfig) {
+  // volatile 字段会原地更新：每次调用读取一次，不能在 apply 时永久缓存。
+  const currentConfig = () => normalizeConfig(rawConfig)
   const log = (message) => {
     try { ctx?.logger?.warn?.(`[dsh-openspec-delivery] ${message}`) } catch { /* 日志不可用时忽略 */ }
   }
@@ -197,10 +163,11 @@ function createTools(ctx, runtimeConfig) {
   return [
     defineTool({
       name: 'openspec_delivery_config',
-      description: 'Read the effective OpenSpec delivery model and Git configuration. This is read-only.',
+      description: 'Read the current OpenSpec delivery models, reasoning efforts and Git configuration. This is read-only.',
       parameters: {},
       output: jsonOutput,
       async execute() {
+        const runtimeConfig = currentConfig()
         return {
           models: runtimeConfig.models,
           git: runtimeConfig.git,
@@ -213,7 +180,7 @@ function createTools(ctx, runtimeConfig) {
     }),
     defineTool({
       name: 'openspec_delivery_prepare',
-      description: 'Create an isolated Git worktree and feature branch for an OpenSpec delivery run. This writes only the DSH delivery state and the new worktree; it does not modify the main worktree, call models, commit, or push.',
+      description: 'Only when the user requests OpenSpec delivery, create an isolated worktree and feature branch for their requirement. On success call openspec_delivery_run with the same changeId. Does not modify the main worktree, commit or push.',
       parameters: {
         changeId: { type: 'string', required: true, description: 'Lowercase kebab-case OpenSpec change id.' },
         requirement: { type: 'string', required: true, description: 'The original user requirement text.' },
@@ -226,7 +193,7 @@ function createTools(ctx, runtimeConfig) {
       },
       output: jsonOutput,
       async execute(args) {
-        return prepareRun(withConfig({
+        return prepareRun({
           change: args.changeId,
           requirement: args.requirement,
           ...(args.repo ? { repo: args.repo } : {}),
@@ -235,12 +202,12 @@ function createTools(ctx, runtimeConfig) {
           ...(args.worktree ? { worktree: args.worktree } : {}),
           ...(args.remote ? { remote: args.remote } : {}),
           ...(args.linkNodeModules !== undefined ? { linkNodeModules: args.linkNodeModules } : {}),
-        }), runtimeConfig)
+        }, currentConfig())
       },
     }),
     defineTool({
       name: 'openspec_delivery_run',
-      description: 'Run the complete OpenSpec delivery pipeline for a prepared change using DSH subagents: planner → developer → independent reviewer (with fix rounds) → deterministic commit. Each stage uses its configured provider/model and stage notifications reuse dsh-pharos. This call waits for the whole pipeline and may take several minutes. Stops before push; never merges or archives.',
+      description: 'Run a prepared OpenSpec delivery: planning, development, independent review with fixes, then commit on the feature branch. Wait for the result, check openspec_delivery_status and report any blockers. After commit, show the target and commit and ask before pushing. Never merges or archives.',
       parameters: {
         changeId: { type: 'string', required: true, description: 'OpenSpec change id previously created by openspec_delivery_prepare.' },
       },
@@ -249,7 +216,8 @@ function createTools(ctx, runtimeConfig) {
         if (!exec || !exec.agent) {
           throw new Error('openspec_delivery_run 必须由 DSH Agent 会话调用（缺少 exec.agent）。')
         }
-        const options = withConfig({ change: args.changeId })
+        const runtimeConfig = currentConfig()
+        const options = { change: args.changeId }
         const { state } = loadRun(options, runtimeConfig)
         if (state.status === 'committed' || state.status === 'pushed') {
           throw new Error(`INVALID_STATE：${state.changeId} 已处于 ${state.status} 状态，不能重复执行主流程；如需推送请使用 openspec_delivery_push。`)
@@ -265,10 +233,10 @@ function createTools(ctx, runtimeConfig) {
           log,
         })
         const notify = createPhaseNotifier({ ctx, runId: state.runId, changeId: state.changeId, log })
-        const finalize = async ({ changeId, commitSubject }) => finalizeRun(withConfig({
+        const finalize = async ({ changeId, commitSubject }) => finalizeRun({
           change: changeId,
           ...(commitSubject ? { 'commit-subject': commitSubject } : {}),
-        }), runtimeConfig)
+        }, runtimeConfig)
         const onProgress = async (patch) => { recordEngineState(options, runtimeConfig, patch) }
         return runDelivery({ run: state, spawnAgent, notify, finalize, onProgress, signal: exec.signal, log })
       },
@@ -281,7 +249,7 @@ function createTools(ctx, runtimeConfig) {
       },
       output: jsonOutput,
       async execute(args) {
-        return statusRun(withConfig({ change: args.changeId }), runtimeConfig)
+        return statusRun({ change: args.changeId }, currentConfig())
       },
     }),
     defineTool({
@@ -293,10 +261,10 @@ function createTools(ctx, runtimeConfig) {
       },
       output: jsonOutput,
       async execute(args) {
-        return finalizeRun(withConfig({
+        return finalizeRun({
           change: args.changeId,
           ...(args.commitSubject ? { 'commit-subject': args.commitSubject } : {}),
-        }), runtimeConfig)
+        }, currentConfig())
       },
     }),
     defineTool({
@@ -307,7 +275,7 @@ function createTools(ctx, runtimeConfig) {
       },
       output: jsonOutput,
       async execute(args) {
-        return pushArgsRun(withConfig({ change: args.changeId }), runtimeConfig)
+        return pushArgsRun({ change: args.changeId }, currentConfig())
       },
     }),
     defineTool({
@@ -319,7 +287,8 @@ function createTools(ctx, runtimeConfig) {
       },
       output: jsonOutput,
       async execute(args, exec) {
-        const options = withConfig({ change: args.changeId })
+        const runtimeConfig = currentConfig()
+        const options = { change: args.changeId }
         const preview = pushArgsRun(options, runtimeConfig)
         if (args.confirmed !== true) {
           const target = preview.workflowArgs
@@ -333,7 +302,7 @@ function createTools(ctx, runtimeConfig) {
         const notify = createPhaseNotifier({ ctx, runId: state.runId, changeId: state.changeId, log })
         if (state.status !== 'pushed') notify('已确认推送 → 正在推送分支 ' + state.branch)
         try {
-          const result = pushRun(withConfig({ change: args.changeId, confirmed: args.confirmed }), runtimeConfig)
+          const result = pushRun({ ...options, confirmed: args.confirmed }, runtimeConfig)
           notify('分支 ' + state.branch + ' 已推送 → OpenSpec 交付全部完成')
           return result
         } catch (error) {
@@ -356,37 +325,47 @@ function registerWhenAvailable(ctx, serviceName, register) {
     try {
       ctx.inject([serviceName], register)
     } catch {
-      // 例如 profile 没有 skills/tools 时，仅跳过对应能力。
+      // 缺少可选服务时，仅跳过对应能力。
     }
   }
 }
 
 /** Host loader entry。 */
 export function apply(ctx, rawConfig = {}) {
-  const runtimeConfig = normalizeConfig(rawConfig)
+  normalizeConfig(rawConfig) // 在装载时也校验初始配置。
   const disposers = []
   const log = (message) => {
     try { ctx?.logger?.warn?.(`[dsh-openspec-delivery] ${message}`) } catch { /* 日志不可用时忽略 */ }
   }
 
-  registerWhenAvailable(ctx, 'skills', (skillCtx) => {
-    const skills = getService(skillCtx, 'skills')
-    if (!skills || typeof skills.register !== 'function') {
-      log('skills service unavailable; bundled skill is not registered')
-      return
-    }
+  // 斜杠命令只把明确的交付请求送入当前会话；与自然语言请求共用工具和审批门禁。
+  registerWhenAvailable(ctx, 'commands', (commandCtx) => {
     try {
-      const dispose = skills.register({
+      const dispose = getService(commandCtx, 'commands').register({
         name: 'openspec-delivery',
-        description: '用插件自有的 DSH subagent 编排完成 OpenSpec 方案、开发、独立审查、提交与人工确认推送，并通过 dsh-pharos 发阶段通知。',
-        whenToUse: '用户要求按 OpenSpec 交付流水线完成一个需求，或明确提到 openspec-delivery。',
-        source: 'bundled',
-        content: readSkillContent(),
-        resourceBase: { kind: 'directory', path: SKILL_DIR },
+        description: 'OpenSpec 交付：方案、开发、独立审查并提交到功能分支，推送前确认。',
+        input: { hint: '<需求>' },
+        recordInput: false,
+        handler({ agent, rawInput, signal }) {
+          const requirement = rawInput.trim()
+          if (!requirement) return { kind: 'error', text: '请在 /openspec-delivery 后输入需求。' }
+          signal.throwIfAborted()
+          agent.followup({
+            id: randomUUID(),
+            role: 'user',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: [
+              '请用 OpenSpec 交付插件完成以下需求。先读取 openspec_delivery_config，再将需求原文和目标仓库绝对路径传给 openspec_delivery_prepare，成功后调用 openspec_delivery_run。',
+              '请用 openspec_delivery_status 核实结果。工具不可用或流程失败时停止并报告，不要手动替代。提交后列出远端、分支和提交，等待我另行确认推送。',
+              '', requirement,
+            ].join('\n') }],
+          })
+          return { kind: 'success', text: 'OpenSpec 交付需求已加入当前会话。' }
+        },
       })
       if (typeof dispose === 'function') disposers.push(dispose)
     } catch (error) {
-      log(`skill registration failed: ${String(error)}`)
+      log(`command registration failed: ${String(error)}`)
     }
   })
 
@@ -411,7 +390,7 @@ export function apply(ctx, rawConfig = {}) {
       return
     }
     try {
-      for (const tool of createTools(ctx, runtimeConfig)) {
+      for (const tool of createTools(ctx, rawConfig)) {
         const dispose = tools.register(tool)
         if (typeof dispose === 'function') disposers.push(dispose)
       }
