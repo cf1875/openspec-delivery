@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OpenSpec 交付",
-    "description": "输入 /openspec-delivery <需求>，或请助手使用 OpenSpec 交付插件。可分别设置方案、开发和独立审查的模型与推理级别。审查通过后提交到独立功能分支，推送前等待确认，不自动合并或归档。可选用 dsh-pharos 接收阶段通知。"
+    "description": "输入 /openspec-delivery <需求> 启动方案、开发和独立审查。可按阶段选择模型、推理级别并设置自动重试。中断后用 status 查进度、resume 在原工作副本续跑。审查通过后提交到独立功能分支，推送前等待确认。"
   }
 }

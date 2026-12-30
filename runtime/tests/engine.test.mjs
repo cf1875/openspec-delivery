@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { extractJsonObject, parseStageResult, runDelivery } from '../engine.mjs';
+import { extractJsonObject, parseStageResult, recoveryCursor, runDelivery } from '../engine.mjs';
 
 function baseRun(overrides = {}) {
   return {
@@ -76,6 +76,7 @@ async function runWith(responses, overrides = {}, hooks = {}) {
   const progress = [];
   const finalized = [];
   const logs = [];
+  const waits = [];
   const run = baseRun(overrides);
   const deps = {
     run,
@@ -110,12 +111,17 @@ async function runWith(responses, overrides = {}, hooks = {}) {
     async onProgress(patch) {
       if (hooks.progressThrows) throw new Error('progress boom');
       progress.push(patch);
+      hooks.onProgress?.(patch);
     },
+    sleep: async (ms) => { waits.push(ms); hooks.onWait?.(ms); },
+    inspect: hooks.inspect,
+    tree: hooks.tree,
+    modelOverride: hooks.modelOverride,
     signal: hooks.signal,
     log: (message) => logs.push(message),
   };
   const result = await runDelivery(deps);
-  return { result, calls, phases, progress, finalized, logs, run };
+  return { result, calls, phases, progress, finalized, logs, run, waits, engine: progress.at(-1) };
 }
 
 test('主流程：方案 → 开发 → 独立 review → 确定性提交 → 停在待推送确认', async () => {
@@ -257,11 +263,11 @@ test('开发 blocked 或 planner 无有效返回时安全停止', async () => {
   assert.match(blocked.phases[blocked.phases.length - 1], /编码实现被阻塞/);
 
   const noPlan = await runWith({ 'openspec-delivery:planner': '这不是 JSON' });
-  assert.equal(noPlan.result.status, 'failed');
+  assert.equal(noPlan.result.status, 'paused');
   assert.equal(noPlan.result.stage, 'planning');
-  assert.equal(noPlan.calls.length, 1);
+  assert.equal(noPlan.calls.length, 2);
   assert.equal(noPlan.finalized.length, 0);
-  assert.match(noPlan.phases[noPlan.phases.length - 1], /方案编写失败/);
+  assert.match(noPlan.phases.at(-1), /方案编写已暂停/);
   assert.match(noPlan.result.message, /不符合 JSON 协议/);
 });
 
@@ -287,18 +293,20 @@ test('允许子代理文本在 JSON 代码块前后带说明文字', async () =>
   assert.equal(result.planSummary, plannerOk.summary);
 });
 
-test('子代理未正常完成时按 failed 停止并带上诊断', async () => {
+test('子代理超时后只重试本轮审查，耗尽预算暂停并带上诊断', async () => {
   const responses = {
     'openspec-delivery:planner': plannerOk,
     'openspec-delivery:developer': devOk,
     'openspec-delivery:reviewer-1': { __stopReason: 'error', text: '', diagnostic: '模型请求超时' },
   };
-  const { result, finalized, phases } = await runWith(responses);
-  assert.equal(result.status, 'failed');
+  const { result, finalized, phases, waits, calls } = await runWith(responses);
+  assert.equal(result.status, 'paused');
+  assert.deepEqual(waits, [5000, 10000]);
+  assert.deepEqual(calls.map(c => c.stage), ['planning', 'development', 'review', 'review', 'review']);
   assert.equal(result.stage, 'review');
   assert.match(result.message, /模型请求超时/);
   assert.equal(finalized.length, 0);
-  assert.match(phases[phases.length - 1], /Code Review 未返回结果/);
+  assert.match(phases.at(-1), /独立审查已暂停/);
 });
 
 test('用户取消（AbortSignal）时返回 cancelled 且不提交', async () => {
@@ -346,28 +354,35 @@ test('finalize 失败时返回 commit-failed 且不抛穿工具调用', async ()
   assert.match(phases[phases.length - 1], /提交未成功/);
 });
 
-test('通知或进度写入抛错不影响交付结果', async () => {
+test('通知可降级；任一关键断点写入失败必须停止', async () => {
   const responses = {
     'openspec-delivery:planner': plannerOk,
     'openspec-delivery:developer': devOk,
     'openspec-delivery:reviewer-1': reviewPass,
   };
-  const { result, logs } = await runWith(responses, {}, { notifyThrows: true, progressThrows: true });
+  const { result, logs } = await runWith(responses, {}, { notifyThrows: true });
   assert.equal(result.status, 'ready-to-push');
   assert.equal(logs.some((line) => /phase notification failed/.test(line)), true);
-  assert.equal(logs.some((line) => /progress persistence failed/.test(line)), true);
+  await assert.rejects(runWith(responses, {}, { progressThrows: true }), /CHECKPOINT_WRITE_FAILED/);
+  const seen = [];
+  await assert.rejects(runWith(responses, {}, {
+    onProgress(p) { if (p.stage === 'development') throw new Error('No space'); },
+    onSpawn(request) { seen.push(request.stage); },
+  }), /CHECKPOINT_WRITE_FAILED/);
+  assert.deepEqual(seen, ['planning']);
 });
 
-test('子代理启动抛错时按阶段 failed 返回', async () => {
+test('子代理模型配置错误直接暂停，不泄漏诊断中的原始请求', async () => {
   const responses = {
     'openspec-delivery:planner': plannerOk,
-    'openspec-delivery:developer': { __throw: new Error('MODEL_ROUTE_NOT_ALLOWED：route 不可用') },
+    'openspec-delivery:developer': { __throw: new Error('MODEL_ROUTE_NOT_ALLOWED：route 不可用. private-payload') },
   };
-  const { result, phases } = await runWith(responses);
-  assert.equal(result.status, 'failed');
+  const { result, phases, waits, engine } = await runWith(responses);
+  assert.equal(result.status, 'paused');
   assert.equal(result.stage, 'development');
-  assert.match(result.message, /route 不可用/);
-  assert.match(phases[phases.length - 1], /编码实现失败/);
+  assert.equal(waits.length, 0);
+  assert.doesNotMatch(JSON.stringify(engine), /private-payload/);
+  assert.match(phases.at(-1), /编码实现已暂停/);
 });
 
 test('缺少必填运行参数或模型路由时直接抛错', async () => {
@@ -414,4 +429,118 @@ test('extractJsonObject 与 parseStageResult 的解析和归一化', () => {
   assert.equal(review.value.issues[1].dimension, 'standards');
   assert.equal(review.value.checks[0].status, 'skipped');
   assert.equal(review.value.tasksRemaining, 1);
+  assert.equal(parseStageResult('reviewer', JSON.stringify({ ...reviewPass, issues: [{ severity: 'high' }] })).ok, false);
+  const valid = '```json\n' + JSON.stringify(reviewPass) + '\n```';
+  assert.equal(parseStageResult('reviewer', valid + '\n```json\n{"verdict":"fail"').ok, false);
+  assert.equal(parseStageResult('reviewer', valid + '\n```json\nnot json\n```').ok, false);
+  assert.equal(parseStageResult('reviewer', JSON.stringify({ ...reviewPass, checks: [{ name: 'unit', status: 'failed' }] })).ok, false);
+});
+
+const invalidRequest = { __stopReason: 'error', diagnostic: 'Subagent failure (code: INVALID_REQUEST; HTTP status: 400)' };
+const normal = { planning: plannerOk, development: devOk, review: reviewPass, fix: devOk };
+
+test('退避期间 Host 退出，恢复需遵守剩余等待时间和已经消耗的重试次数', async () => {
+  const response = { __stopReason: 'error', diagnostic: 'HTTP 429 Retry-After: 30' };
+  const initial = await runWith(() => response, { retry: { maxRetries: 1 } });
+  const engine = initial.progress.find(p => p.nextRetryAt);
+  assert.equal(engine.retryCount, 1);
+  const resumed = await runWith(() => response, { engine, retry: { maxRetries: 1 } });
+  assert.equal(resumed.waits.length, 1);
+  assert.ok(resumed.waits[0] > 0 && resumed.waits[0] <= 30000);
+  assert.equal(resumed.calls.length, 1);
+  assert.equal(resumed.result.status, 'paused');
+});
+
+test('最后一轮未通过或返工被阻塞，人工处理后的复核必须拿到最新证据', async () => {
+  const respond = req => req.stage === 'review' ? reviewFail(req.label.endsWith('-1') ? '初次意见' : '最后一次意见') : normal[req.stage];
+  const exhausted = await runWith(respond, { maxReviewRounds: 1 });
+  const reviewAgain = await runWith(() => reviewPass, { engine: exhausted.engine, maxReviewRounds: 1 });
+  assert.match(reviewAgain.calls[0].prompt, /最后一次意见/);
+  assert.equal(reviewAgain.result.reviewRounds, 2);
+  const blocked = await runWith(req => req.stage === 'fix'
+    ? { status: 'blocked', blockers: ['本轮缺少依赖'], tests: [{ command: 'npm run check-fix', exitCode: 1 }] } : respond(req));
+  const fixAgain = await runWith(req => normal[req.stage], { engine: blocked.engine });
+  assert.match(fixAgain.calls[0].prompt, /本轮缺少依赖/);
+  assert.match(fixAgain.calls[0].prompt, /npm run check-fix/);
+});
+
+for (const point of ['planner', 'developer', 'reviewer-1', 'developer-fix-1', 'reviewer-2']) {
+  test(`恢复 ${point}：400 最多一次，重启后从原阶段继续且只提交一次`, async () => {
+    const needsFix = point.includes('fix') || point === 'reviewer-2';
+    const deliver = ({ label, stage }) => needsFix && label.endsWith(':reviewer-1') ? reviewFail('缺少唯一性校验') : normal[stage];
+    const failed = await runWith(req => req.label.endsWith(':' + point) ? invalidRequest : deliver(req));
+    assert.deepEqual(failed.waits, [5000]);
+    assert.equal(failed.result.status, 'paused');
+    assert.equal(failed.result.lastError.httpStatus, 400);
+    assert.equal(failed.finalized.length, 0);
+    assert.equal(failed.calls.at(-2).label, failed.calls.at(-1).label);
+    const engine = JSON.parse(JSON.stringify(failed.engine));
+    const resumed = await runWith(deliver, { engine }, { modelOverride: { provider: 'alternative', model: 'test', reasoningEffort: 'max' } });
+    assert.equal(resumed.calls[0].label, `openspec-delivery:${point}`);
+    assert.equal(resumed.calls[0].provider, 'alternative');
+    assert.ok(resumed.calls.slice(1).every(call => call.provider !== 'alternative'));
+    if (needsFix) assert.match(resumed.calls[0].prompt, /缺少唯一性校验/);
+    assert.equal(resumed.result.reviewRounds, needsFix ? 2 : 1);
+    assert.equal(resumed.result.status, 'ready-to-push');
+    assert.equal(resumed.finalized.length, 1);
+    assert.equal(resumed.result.commitSubject, plannerOk.commitSubject);
+    assert.ok(Object.values(resumed.engine.checkpoints).some(e => e.attempts === 3));
+    assert.equal(resumed.engine.checkpoints.commit.attempts, 1);
+  });
+}
+
+test('每阶段/每轮技术预算独立，单次异常不增加业务返工次数', async () => {
+  const seen = new Set();
+  const delivered = await runWith(req => {
+    if (!seen.has(req.label)) { seen.add(req.label); return invalidRequest; }
+    return req.label.endsWith('reviewer-1') ? reviewFail() : normal[req.stage];
+  }, { maxReviewRounds: 1 });
+  assert.equal(delivered.result.status, 'ready-to-push');
+  assert.equal(delivered.calls.length, 10);
+  assert.equal(delivered.waits.length, 5);
+  assert.equal(delivered.result.reviewRounds, 2);
+  assert.equal(delivered.finalized.length, 1);
+});
+
+test('退避期间用户取消不再启动子代理，关闭自动重试仍保留断点', async () => {
+  const controller = new AbortController();
+  const failDev = req => req.stage === 'development' ? invalidRequest : normal[req.stage];
+  const stopped = await runWith(failDev, {}, { signal: controller.signal, onWait() { controller.abort(); } });
+  assert.equal(stopped.result.status, 'cancelled');
+  assert.equal(stopped.calls.length, 2);
+  assert.equal(stopped.result.resume.stage, 'development');
+  const off = await runWith(failDev, { retry: { enabled: false } });
+  assert.deepEqual(off.waits, []);
+  assert.equal(off.result.resume.stage, 'development');
+  const aborted = await runWith(() => ({ __stopReason: 'aborted' }));
+  assert.equal(aborted.result.status, 'cancelled');
+  assert.equal(aborted.calls.length, 1);
+});
+
+test('提交失败只重试提交；已审树变化时必须重审；审查中发生变化则不提交', async () => {
+  const respond = req => normal[req.stage];
+  const failed = await runWith(respond, {}, { tree: () => 'tree-a', finalizeError: new Error('Git failed') });
+  const same = await runWith(respond, { engine: failed.engine }, { tree: () => 'tree-a' });
+  assert.equal(same.calls.length, 0);
+  assert.equal(same.result.status, 'ready-to-push');
+  const changed = await runWith(respond, { engine: failed.engine }, { tree: () => 'tree-b' });
+  assert.deepEqual(changed.calls.map(c => c.stage), ['review']);
+  assert.equal(changed.engine.reviewTree, 'tree-b');
+  let tree = 0;
+  const mismatch = await runWith(respond, {}, { tree: () => `tree-${++tree}` });
+  assert.equal(mismatch.result.status, 'paused');
+  assert.equal(mismatch.engine.reviewPassed, false);
+  assert.equal(mismatch.finalized.length, 0);
+});
+
+test('0.6 已有阶段仅在有完成证据时恢复；不接受凭空跳到审查/返工', async () => {
+  const legacy = { status: 'failed', stage: 'review', reviewRound: 1, planSummary: '已有方案', lastDeveloper: devOk };
+  const result = await runWith(() => reviewPass, { engine: legacy });
+  assert.deepEqual(result.calls.map(c => c.stage), ['review']);
+  for (const patch of [{ planSummary: null }, { lastDeveloper: null }, { stage: 'fix' }, { reviewRound: 7 }, { stage: 'other' }]) {
+    assert.throws(() => recoveryCursor(baseRun({ engine: { ...legacy, ...patch } })), /CHECKPOINT_INVALID/);
+  }
+  const unchecked = await runWith(req => normal[req.stage], { maxReviewRounds: 0 }, { inspect: () => ({ tasks: { checked: 2, unchecked: 1 } }) });
+  assert.equal(unchecked.result.status, 'needs-human');
+  assert.equal(unchecked.finalized.length, 0);
 });

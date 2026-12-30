@@ -3,9 +3,11 @@
  * 不需要真实 DSH 进程，用假的 ctx.subagents / ctx.emit 检查接口契约。
  */
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { test } from 'node:test';
 import { buildWorkflowRunInfo, createPhaseNotifier, PHASE_EVENT } from '../notify.mjs';
 import { createSubagentRunner, extractOutputText } from '../runner.mjs';
+import { classifyFailure } from '../retry.mjs';
 
 function fakeActivation({ output = [{ type: 'text', text: '{"ok":true}' }], stopReason = 'completed', diagnostic, disposeImpl } = {}) {
   const calls = { dispose: 0 };
@@ -59,6 +61,7 @@ test('runner 用 spawn 后端与阶段 provider/model 启动子代理并返回�
   assert.deepEqual(spec.agentOptions, { provider: 'feishu', model: 'gpt-6.3-astra', reasoningEffort: undefined });
   assert.equal(spec.delivery, 'caller');
   assert.equal(spec.signal, controller.signal);
+  assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
   assert.deepEqual(result, { ok: true, stopReason: 'completed', text: '结果文本', diagnostic: '', childId: 'child-session-1', name: 'agent-1' });
   assert.equal(activation.calls.dispose, 1, '结果取得后应释放 activation');
 });
@@ -127,7 +130,123 @@ test('runner 未传 signal 时自动补一个未取消的 AbortSignal', async ()
   assert.equal(typeof specs[0].signal, 'object');
   assert.equal(typeof specs[0].signal.aborted, 'boolean');
   assert.equal(specs[0].signal.aborted, false);
+  assert.equal(Object.hasOwn(specs[0], 'cwd'), false);
 });
+
+test('重试时传入工作副本 cwd 并新建 activation；只传递安全诊断、不带出失败输出', async () => {
+  const specs = [];
+  const children = [];
+  const logs = [];
+  const spawnAgent = createSubagentRunner({
+    parent: { id: 'parent' }, log: line => logs.push(line),
+    ctx: { subagents: { async startActivation(spec) {
+      specs.push(spec);
+      const child = fakeActivation(specs.length === 1 ? {
+        stopReason: 'error', diagnostic: 'Subagent failure (code: INVALID_REQUEST; HTTP status: 400) secret-body',
+        output: [{ type: 'text', text: 'secret-output' }], disposeImpl: () => { throw new Error('secret-dispose'); },
+      } : { diagnostic: 'secret-success' });
+      child.childId = 'child-' + specs.length;
+      children.push(child);
+      return child;
+    } } },
+  });
+  const request = { label: 'same-stage', cwd: 'E:\\isolated worktree', prompt: 'task', provider: 'a', model: 'b' };
+  const first = await spawnAgent(request);
+  const second = await spawnAgent({ ...request, prompt: '接管' });
+  assert.deepEqual(specs.map(s => [s.cwd, Object.hasOwn(s, 'childId')]), [[request.cwd, false], [request.cwd, false]]);
+  assert.deepEqual(children.map(c => c.calls.dispose), [1, 1]);
+  assert.notEqual(first.childId, second.childId);
+  assert.equal(first.ok, false);
+  assert.equal(first.text, '');
+  assert.equal(second.ok, true);
+  assert.deepEqual(classifyFailure(first), { code: 'INVALID_REQUEST', httpStatus: 400, compact: true, retryable: true, maxRetries: 1 });
+  assert.doesNotMatch(JSON.stringify([first, second, logs]), /secret-/);
+});
+
+test('startActivation 和 result 抛错也要脱敏；释放已取得的句柄，保留限流与取消信号', async () => {
+  const activation = fakeActivation();
+  let calls = 0;
+  const spawnAgent = createSubagentRunner({
+    parent: { id: 'p' }, ctx: { subagents: { async startActivation() {
+      if (calls++ === 0) throw Object.assign(new Error('private-start'), { status: 429, providerRetryAfterMs: 12500 });
+      activation.result = Promise.reject(new DOMException('private-result', 'AbortError'));
+      return activation;
+    } } },
+  });
+  await assert.rejects(spawnAgent({}), error => {
+    assert.doesNotMatch(error.message, /private-/);
+    assert.deepEqual(classifyFailure(error), { code: 'RATE_LIMITED', httpStatus: 429, retryable: true, compact: false, retryAfterMs: 12500 });
+    return true;
+  });
+  await assert.rejects(spawnAgent({}), error => error.code === 'ABORTED' && !error.message.includes('private-'));
+  assert.equal(activation.calls.dispose, 1);
+});
+
+test('completed 但没有最终文本按无结果处理；refusal 和 aborted 不自动重试', async () => {
+  for (const [stopReason, code] of [['completed', 'NO_RESULT'], ['aborted', 'ABORTED'], ['refusal', 'REFUSAL']]) {
+    const activation = fakeActivation({ stopReason, output: [{ type: 'reasoning', text: 'not a result' }] });
+    const spawnAgent = createSubagentRunner({ parent: {}, ctx: { subagents: { startActivation: async () => activation } } });
+    const result = await spawnAgent({});
+    assert.equal(result.ok, false);
+    assert.equal(result.code, code);
+    assert.equal(classifyFailure(result).retryable, code === 'NO_RESULT');
+    assert.equal(activation.calls.dispose, 1);
+  }
+});
+
+test('调用前已取消则绝不发布新子代理，也不透传用户的原始 reason', async () => {
+  let starts = 0;
+  const spawnAgent = createSubagentRunner({
+    parent: {}, ctx: { subagents: { async startActivation() { starts++; return fakeActivation(); } } },
+  });
+  await assert.rejects(spawnAgent({ signal: AbortSignal.abort('secret-reason') }), error => {
+    assert.doesNotMatch(error.message, /secret-reason/);
+    return error.code === 'ABORTED' && error.name === 'AbortError';
+  });
+  assert.equal(starts, 0);
+});
+
+for (const duringStart of [false, true]) {
+  test(`发布${duringStart ? '与返回之间' : '后'}取消：只调用一次 dispose，等待资源释放，失败也不覆盖取消`, { timeout: 3000 }, async () => {
+    const controller = new AbortController();
+    const published = Promise.withResolvers();
+    const disposed = Promise.withResolvers();
+    const result = Promise.withResolvers();
+    const cleanup = Promise.withResolvers();
+    const logs = [];
+    const order = [];
+    const activation = {
+      get result() { published.resolve(); return result.promise; },
+      async dispose() {
+        order.push('dispose');
+        // 发布后仅 dispose 能结算 result；不能等 result 完成后才申请取消。
+        result.resolve({ stopReason: 'aborted', output: [] });
+        disposed.resolve();
+        await cleanup.promise;
+        order.push('cleaned');
+        if (duringStart) throw new Error('secret-cleanup');
+      },
+    };
+    const spawnAgent = createSubagentRunner({
+      parent: {}, log: line => logs.push(line),
+      ctx: { subagents: { async startActivation() {
+        if (duringStart) controller.abort();
+        return activation;
+      } } },
+    });
+    const run = spawnAgent({ signal: controller.signal }).finally(() => order.push('returned'));
+    await published.promise;
+    if (!duringStart) controller.abort();
+    await disposed.promise;
+    assert.deepEqual(order, ['dispose']);
+    cleanup.resolve();
+    await assert.rejects(run, { name: 'AbortError', code: 'ABORTED' });
+    assert.deepEqual(order, ['dispose', 'cleaned', 'returned']);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    assert.equal(logs.length, duringStart ? 1 : 0);
+    assert.doesNotMatch(logs.join('\n'), /secret-/);
+  });
+}
 
 test('phase notifier 广播与旧 workflow 相同结构的 workflow/phase 事件', () => {
   const emitted = [];

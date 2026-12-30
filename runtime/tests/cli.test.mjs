@@ -11,7 +11,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { readConfig, recordEngineState, validateCommitSubject } from '../lib.mjs';
+import { readConfig, recordEngineState, reviewTree, validateCommitSubject } from '../lib.mjs';
+import { withRunLock } from '../lease.mjs';
 
 const RUNTIME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(RUNTIME_DIR, 'cli.mjs');
@@ -91,11 +92,15 @@ test('prepare 建独立 worktree/新分支且不改主工作区', () => {
   assert.equal(result.json.workflowArgs.requirement, requirementText);
   assert.equal(result.json.workflowArgs.models.planner.provider, 'feishu');
   assert.equal(result.json.workflowArgs.models.planner.model, 'gpt-6-astra');
+  assert.equal(result.json.workflowArgs.subagentProvider, 'spawn');
+  assert.deepEqual(result.json.workflowArgs.retry, { enabled: true, maxRetries: 2, initialDelaySeconds: 5, backupOnInterrupt: false });
   assert.equal(git(remote, ['for-each-ref', '--format=%(refname)', 'refs/heads']), '', 'prepare 不应推送');
 });
 
-test('prepare 快照保存档位 ID；修改配置不影响已准备的运行', () => {
+test('prepare 快照保存档位 ID、重试策略和子代理后端；修改配置不影响已准备的运行', () => {
   const config = readConfig(CONFIG);
+  config.subagentProvider = '  alternate  ';
+  config.retry = { enabled: false, maxRetries: 4, initialDelaySeconds: 7, backupOnInterrupt: true };
   config.models.planner.reasoningEffort = ' max ';
   config.models.developer.reasoningEffort = 'off';
   config.models.reviewer.reasoningEffort = ' ';
@@ -108,11 +113,29 @@ test('prepare 快照保存档位 ID；修改配置不影响已准备的运行', 
   assert.equal(models.planner.reasoningEffort, 'max');
   assert.equal(models.developer.reasoningEffort, 'off');
   assert.ok(!Object.hasOwn(models.reviewer, 'reasoningEffort'));
+  assert.deepEqual(result.json.workflowArgs.retry, config.retry);
+  assert.equal(result.json.workflowArgs.subagentProvider, 'alternate');
+  config.subagentProvider = 'new';
+  config.retry.maxRetries = 1;
   config.models.planner.reasoningEffort = 'low';
   write(file, JSON.stringify(config));
-  assert.deepEqual(runCli(['status', ...args]).json.models, models);
+  const status = runCli(['status', ...args]).json;
+  assert.deepEqual(status.models, models);
+  assert.deepEqual(status.retry, result.json.workflowArgs.retry);
+  assert.equal(status.subagentProvider, 'alternate');
+  assert.throws(() => readConfig({ ...config, retry: { maxRetries: -1 } }), { code: 'CONFIG_INVALID' });
   config.models.planner.reasoningEffort = 1;
   assert.throws(() => readConfig(config), /models\.planner\.reasoningEffort/);
+});
+
+test('并发 CLI prepare/finalize/push 遵守同一把运行锁且保留错误码', () => {
+  withRunLock(stateDir, 'demo-change', () => {
+    for (const command of ['prepare', 'finalize', 'push']) {
+      const blocked = runCli([command, '--confirmed', '--change', 'demo-change', '--state-dir', stateDir, '--config', CONFIG]);
+      assert.equal(blocked.status, 1);
+      assert.equal(blocked.json.error.code, 'RUN_IN_PROGRESS', blocked.stdout + blocked.stderr);
+    }
+  });
 });
 
 test('recordEngineState 只更新 engine 进度，不影响 status 与 finalize 门禁', () => {
@@ -149,6 +172,9 @@ test('finalize 拒绝未勾选的 tasks.md', () => {
   write(path.join(changeDir, 'tasks.md'), '## 1. 实现\n\n- [ ] 1.1 [feature，1h，依赖：无] 新增 demo.js。验收：node -e 可运行。\n');
   write(path.join(wt, 'demo.js'), 'export const ok = true;\n');
 
+  const old = runCli(['finalize', '--change', 'demo-change', '--state-dir', stateDir, '--config', CONFIG]);
+  assert.equal(old.json.error.code, 'REVIEW_REQUIRED', '只有旧版通过标记但未绑定 Git 树时必须重审');
+  recordEngineState({ change: 'demo-change', 'state-dir': stateDir, config: CONFIG }, undefined, { reviewTree: reviewTree(json) });
   const result = runCli(['finalize', '--change', 'demo-change', '--commit-subject', 'feat: 实现演示功能', '--state-dir', stateDir, '--config', CONFIG]);
   assert.equal(result.status, 1);
   assert.equal(result.json.error.code, 'UNCHECKED_TASKS');
@@ -162,10 +188,14 @@ test('finalize 提交但不 push；push 需 --confirmed', () => {
   const tasksFile = path.join(wt, 'openspec', 'changes', 'demo-change', 'tasks.md');
   writeFileSync(tasksFile, readFileSync(tasksFile, 'utf8').replace('- [ ] 1.1', '- [x] 1.1'), 'utf8');
 
+  const stale = runCli(['finalize', '--change', 'demo-change', '--state-dir', stateDir, '--config', CONFIG]);
+  assert.equal(stale.json.error.code, 'REVIEW_TREE_MISMATCH', 'CLI 不能沿用变动前的审查结论');
+  assert.equal(git(wt, ['diff', '--cached', '--name-only']), '', '过期凭据不得触碰实际暂存区');
+  recordEngineState({ change: 'demo-change', 'state-dir': stateDir, config: CONFIG }, undefined, { reviewTree: reviewTree(json) });
   const finalize = runCli(['finalize', '--change', 'demo-change', '--commit-subject', 'feat: 实现演示功能', '--state-dir', stateDir, '--config', CONFIG]);
   assert.equal(finalize.status, 0, finalize.stdout + finalize.stderr);
   assert.equal(finalize.json.ok, true);
-  assert.ok(/^[0-9a-f]{7,40}$/.test(finalize.json.commitHash));
+  assert.match(finalize.json.commitHash, /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
   assert.ok(finalize.json.filesChanged.includes('demo.js'));
   assert.equal(finalize.json.pushed, false);
   assert.equal(git(wt, ['status', '--porcelain']), '');

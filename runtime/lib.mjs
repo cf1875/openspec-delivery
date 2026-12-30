@@ -11,7 +11,6 @@
  * 约定：所有命令只把机器可读 JSON 写到 stdout；失败也输出 `{ ok: false, error }`。
  * 本文件不涉及模型调用；模型路由与阶段编排在 engine.mjs / runner.mjs 中。
  */
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   existsSync,
@@ -27,6 +26,12 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { CliError, assertWorktreeState, candidateTree, checkCommit, runGit, trimForError } from './git-guard.mjs';
+import { withRunLock } from './lease.mjs';
+import { blockingIssues } from './prompts.mjs';
+import { normalizeRetry } from './retry.mjs';
+
+export { CliError, runGit };
 
 const RUNTIME_DIR = path.dirname(fileURLToPath(import.meta.url));
 /** 本 CLI 的绝对路径。 */
@@ -45,18 +50,6 @@ function defaultStateDir() {
     ? process.env.DSH_HOME.trim()
     : path.join(os.homedir(), '.dsh');
   return path.join(path.resolve(home), 'storages', 'openspec-delivery');
-}
-
-/**
- * 带错误码的 CLI 异常。
- */
-export class CliError extends Error {
-  constructor(code, message, details) {
-    super(message);
-    this.name = 'CliError';
-    this.code = code;
-    this.details = details;
-  }
 }
 
 /** 校验 change id；不合法时抛 CliError。 */
@@ -94,6 +87,17 @@ export function validateCommitSubject(subject) {
   return value;
 }
 
+function retrySnapshot(input) {
+  try {
+    return normalizeRetry(input);
+  } catch (error) {
+    if (error.code === 'CONFIG_INVALID') throw new CliError(error.code, error.message);
+    throw error;
+  }
+}
+
+const subagentBackend = (value) => typeof value === 'string' && value.trim() ? value.trim() : 'spawn';
+
 /** 归一化文件配置或 Host 插件直接传入的运行时配置。 */
 function normalizeConfig(parsed, configPath) {
   const input = parsed && typeof parsed === 'object' ? parsed : {};
@@ -130,6 +134,8 @@ function normalizeConfig(parsed, configPath) {
       worktreeRoot: typeof git.worktreeRoot === 'string' ? git.worktreeRoot.trim() : '',
     },
     maxReviewRounds,
+    retry: retrySnapshot(input.retry),
+    subagentProvider: subagentBackend(input.subagentProvider),
     linkNodeModules: input.linkNodeModules !== false,
   };
 }
@@ -191,38 +197,6 @@ export function parseCliArgs(argv) {
   return { command, options };
 }
 
-const trimForError = (value, max = 3000) => String(value || '').trim().slice(-max);
-
-/**
- * 执行 git 命令（不经过 shell，避免 Windows 引号问题）。
- * @param {string} cwd git 命令的工作目录
- * @param {string[]} args git 参数
- * @param {{allowFailure?: boolean, timeout?: number}} [opts]
- */
-export function runGit(cwd, args, opts = {}) {
-  const result = spawnSync('git', args, {
-    cwd,
-    encoding: 'utf8',
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-    timeout: opts.timeout ?? 180000,
-    maxBuffer: 64 * 1024 * 1024,
-    windowsHide: true,
-  });
-  if (result.error) {
-    throw new CliError('GIT_EXECUTION_FAILED', `无法执行 git：${result.error.message}`);
-  }
-  const stdout = result.stdout || '';
-  const stderr = result.stderr || '';
-  if (result.status !== 0 && !opts.allowFailure) {
-    throw new CliError(
-      'GIT_FAILED',
-      `git ${args.join(' ')} 执行失败（exit ${result.status}）：${trimForError(stderr || stdout)}`,
-      { args, status: result.status, stderr: trimForError(stderr), stdout: trimForError(stdout) },
-    );
-  }
-  return { status: result.status ?? 1, stdout, stderr };
-}
-
 /** 找到并返回主仓库真实根目录。 */
 export function resolveRepoRoot(repoArg) {
   const start = repoArg ? path.resolve(repoArg) : process.cwd();
@@ -255,11 +229,14 @@ export function loadState(stateRoot, changeId) {
   if (!existsSync(file)) {
     throw new CliError('STATE_NOT_FOUND', `没有找到 ${changeId} 的运行状态（${file}）。请先执行 prepare。`);
   }
+  let state;
   try {
-    return JSON.parse(readFileSync(file, 'utf8'));
+    state = JSON.parse(readFileSync(file, 'utf8'));
   } catch (error) {
     throw new CliError('STATE_CORRUPT', `运行状态文件损坏：${file}（${error.message}）`);
   }
+  if (state?.changeId !== changeId) throw new CliError('STATE_CORRUPT', `状态记录与请求的变更 ${changeId} 不一致。`);
+  return state;
 }
 
 /** 原子写入运行状态。 */
@@ -377,6 +354,11 @@ export function prepareRun(options, runtimeConfig) {
   const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
   const stateRoot = resolveStateRoot(options, config);
   const changeId = validateChangeId(String(options.change || '').trim());
+  return withRunLock(stateRoot, changeId, (lease) => prepareLocked(options, config, stateRoot, changeId, lease));
+}
+
+function prepareLocked(options, config, stateRoot, changeId, lease) {
+  const retry = retrySnapshot(config.retry);
   const requirement = readRequirement(options);
   const repoRoot = resolveRepoRoot(options.repo);
   const stateFile = statePath(stateRoot, changeId);
@@ -423,6 +405,7 @@ export function prepareRun(options, runtimeConfig) {
     throw new CliError('WORKTREE_EXISTS', `worktree 路径已存在：${worktreePath}。请清理后重试，或换一个 changeId。`);
   }
 
+  lease.assertOwned();
   ensureDir(path.dirname(worktreePath));
   runGit(repoRoot, ['worktree', 'add', '-b', branch, worktreePath, baseSha]);
 
@@ -446,6 +429,8 @@ export function prepareRun(options, runtimeConfig) {
     remote,
     models: config.models,
     maxReviewRounds: config.maxReviewRounds,
+    retry,
+    subagentProvider: subagentBackend(config.subagentProvider),
     cliPath: CLI_PATH,
     stateDir: stateRoot,
     configPath: config.configPath,
@@ -458,6 +443,7 @@ export function prepareRun(options, runtimeConfig) {
     updatedAt: createdAt,
     linkedNodeModules,
   };
+  lease.assertOwned();
   saveState(stateRoot, state);
   return {
     ok: true,
@@ -474,35 +460,21 @@ export function prepareRun(options, runtimeConfig) {
   };
 }
 
-/** 读取并核对 worktree 的 HEAD 与状态。 */
-function assertWorktreeState(state, expectedStatuses) {
-  if (!expectedStatuses.includes(state.status)) {
-    throw new CliError('INVALID_STATE', `当前状态为 ${state.status}，不能执行该操作（期望：${expectedStatuses.join('/')}）。`);
-  }
-  if (!existsSync(state.worktreePath)) throw new CliError('WORKTREE_MISSING', `worktree 不存在：${state.worktreePath}`);
-  const branchNow = runGit(state.worktreePath, ['rev-parse', '--abbrev-ref', 'HEAD']).stdout.trim();
-  if (branchNow !== state.branch) {
-    throw new CliError('WRONG_BRANCH', `worktree 当前分支是 ${branchNow}，不是记录的 ${state.branch}。`);
-  }
-  const status = runGit(state.worktreePath, ['status', '--porcelain=v1']).stdout.trim();
-  return { dirty: status !== '', statusText: status };
-}
-
-/** 列出未跟踪/已修改文件（用于返回给模型读，不依赖对中文的引号转义）。 */
-function porcelainSummary(worktreePath) {
-  const result = runGit(worktreePath, ['status', '--porcelain=v1'], { allowFailure: true });
-  return result.stdout.split(/\r?\n/).filter(Boolean);
-}
+const REQUIRED_ARTIFACTS = ['proposal.md', 'design.md', 'tasks.md', '.openspec.yaml'];
 
 /** 检查 OpenSpec 产物是否为可交付形态；返回统计信息。 */
 function inspectArtifacts(state) {
   const changeDir = path.join(state.worktreePath, 'openspec', 'changes', state.changeId);
-  const required = ['proposal.md', 'design.md', 'tasks.md', '.openspec.yaml'];
-  const missing = required.filter((name) => !existsSync(path.join(changeDir, name)));
+  for (const dir of ['openspec', 'openspec/changes', `openspec/changes/${state.changeId}`, `openspec/changes/${state.changeId}/specs`]) {
+    if (!lstatSync(path.join(state.worktreePath, dir), { throwIfNoEntry: false })?.isDirectory()) {
+      throw new CliError('ARTIFACTS_INCOMPLETE', `缺少 OpenSpec 产物目录或使用了符号链接：${dir}`);
+    }
+  }
+  const missing = REQUIRED_ARTIFACTS.filter((name) => !lstatSync(path.join(changeDir, name), { throwIfNoEntry: false })?.isFile());
   if (missing.length > 0) {
     throw new CliError('ARTIFACTS_INCOMPLETE', `OpenSpec 产物缺少：${missing.join('、')}（目录：${changeDir}）`);
   }
-  const specFiles = listFilesRecursive(path.join(changeDir, 'specs')).filter((file) => file.endsWith('spec.md'));
+  const specFiles = listFilesRecursive(path.join(changeDir, 'specs')).filter((file) => path.basename(file) === 'spec.md');
   if (specFiles.length === 0) {
     throw new CliError('ARTIFACTS_INCOMPLETE', `OpenSpec 产物缺少 specs/<capability>/spec.md（目录：${changeDir}）`);
   }
@@ -517,6 +489,23 @@ function inspectArtifacts(state) {
   };
 }
 
+/** 恢复/重试只能继续在原分支的原基准上，不能把未知提交混进本次变更。 */
+export function inspectWorktree(state, { artifacts = false, changes = false } = {}) {
+  validateChangeId(state.changeId);
+  const current = assertWorktreeState(state, ['prepared']);
+  if (current.head !== state.baseSha) {
+    throw new CliError('HEAD_MISMATCH', `worktree HEAD ${current.head} 与基准提交 ${state.baseSha} 不一致，请人工检查。`);
+  }
+  const result = artifacts ? inspectArtifacts(state) : { tasks: null };
+  return { ...current, ...result, changes: changes ? current.summary.map((entry) => entry.slice(3)) : [] };
+}
+
+/** 全量 Git 树的对象 ID，不从给模型的有界文件清单推断审查范围。 */
+export function reviewTree(state) {
+  const { gitDir } = inspectWorktree(state);
+  return candidateTree(state.worktreePath, gitDir);
+}
+
 /**
  * 校验提交/推送前必须存在的独立审查通过凭据。
  * reviewPassed 由 engine.mjs 在 reviewer verdict=pass 且 tasksRemaining=0 后写入，
@@ -526,111 +515,151 @@ function inspectArtifacts(state) {
 function assertReviewPassed(state) {
   const engine = state && state.engine && typeof state.engine === 'object' ? state.engine : null;
   const review = engine && engine.review && typeof engine.review === 'object' ? engine.review : null;
-  if (engine?.reviewPassed !== true || review?.verdict !== 'pass' || review?.tasksRemaining !== 0) {
+  const legacy = ['committed', 'pushed'].includes(state.status) && engine?.reviewTree == null && !engine?.checkpointVersion;
+  const failedCheck = Array.isArray(review?.checks) && review.checks.some((check) => check?.status === 'failed');
+  if (engine?.reviewPassed !== true || review?.verdict !== 'pass' || review?.tasksRemaining !== 0
+    || blockingIssues(review).length > 0 || (!legacy && failedCheck)) {
     throw new CliError(
       'REVIEW_REQUIRED',
       '当前运行没有可验证的独立 Code Review 通过记录；请先通过 openspec_delivery_run 完成 reviewer 审查，不能直接 finalize 或 push。',
       { reviewPassed: engine?.reviewPassed === true, verdict: review?.verdict ?? null, tasksRemaining: review?.tasksRemaining ?? null },
     );
   }
+  // 旧版本的 committed/pushed 没有树凭据，仍能幂等查询和确认推送；旧 prepared 必须重审。
+  if (legacy) return;
+  const validTree = typeof engine.reviewTree === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(engine.reviewTree);
+  const validStage = engine.stage === 'commit' && Number.isInteger(engine.reviewRound)
+    && engine.reviewRound >= 1 && engine.reviewRound <= (state.maxReviewRounds ?? 2) + 1;
+  if (!validTree || (state.status === 'prepared' && !validStage)) {
+    throw new CliError('REVIEW_REQUIRED', '缺少提交阶段的独立审查树凭据，请先通过 openspec_delivery_run 重新审查。');
+  }
 }
 
-/**
- * finalize：校验产物与任务勾选，提交工作树内全部改动；绝不 push。
- * @param {Record<string, string|boolean|undefined>} options
- */
-export function finalizeRun(options, runtimeConfig) {
+function assertCurrentCommit(state) {
+  const { head, dirty } = assertWorktreeState(state, ['committed', 'pushed']);
+  if (head !== state.commitHash) {
+    throw new CliError('HEAD_MISMATCH', `worktree HEAD ${head} 与记录的提交 ${state.commitHash} 不一致。`);
+  }
+  if (dirty || state.postCommitDirty) throw new CliError('WORKTREE_DIRTY', '提交后工作树有改动；请人工检查后再操作。');
+  if (state.engine.reviewTree != null) checkCommit(state, head, state.commitSubject);
+}
+
+/** 同时校验磁盘产物和受审 Git 树；被忽略的文件不能充当随提交交付的产物。 */
+function checkedDelivery(state, artifacts) {
+  const { changeId } = state;
+  if (artifacts.tasks.unchecked > 0) {
+    throw new CliError(
+      'UNCHECKED_TASKS',
+      `tasks.md 还有 ${artifacts.tasks.unchecked} 个未勾选任务（已勾选 ${artifacts.tasks.checked} 个）。请先完成并勾选。`,
+      { tasks: artifacts.tasks, tasksPath: 'openspec/changes/' + changeId + '/tasks.md' },
+    );
+  }
+  const filesChanged = runGit(state.worktreePath, [
+    'diff', '--no-renames', '--name-only', '-z', state.baseSha, state.engine.reviewTree, '--',
+  ]).stdout.split('\0').filter(Boolean);
+  if (!filesChanged.length) throw new CliError('EMPTY_CHANGE', '工作树没有任何可提交的改动。');
+  const files = new Set(filesChanged);
+  if (REQUIRED_ARTIFACTS.some((name) => !files.has(`openspec/changes/${changeId}/${name}`))
+    || artifacts.specFiles.some((name) => !files.has(name))) {
+    throw new CliError('ARTIFACTS_INCOMPLETE', '受审的 Git 树不含全部 OpenSpec 产物，请检查 .gitignore 和暂存内容。');
+  }
+  return { filesChanged, tasks: artifacts.tasks, specFiles: artifacts.specFiles };
+}
+
+/** 正常提交和中断认领共用同一后置门禁。未通过时保留 prepared，不能据此 push。 */
+function finishCommit(stateRoot, state, current, { dryRun, lease, delivery, changedBeforeStage } = {}) {
+  const commitHash = current.head;
+  const commitSubject = validateCommitSubject(state.engine.commitSubject);
+  checkCommit(state, commitHash, commitSubject);
+  if (current.dirty) {
+    throw new CliError('POST_COMMIT_DIRTY', `提交 ${commitHash} 已创建，但工作树仍有改动。未 push，请人工检查。`);
+  }
+  const { filesChanged, tasks, specFiles } = delivery ?? checkedDelivery(state, inspectArtifacts(state));
+  if (!dryRun) {
+    const updatedAt = nowIso();
+    const engine = {
+      ...state.engine, status: 'committed', stage: 'commit', message: null, commitHash, commitSubject, filesChanged,
+      completedAt: updatedAt, updatedAt, resume: null, nextRetryAt: null, lastError: null,
+    };
+    if (engine.checkpoints) {
+      engine.checkpoints = { ...engine.checkpoints, commit: { ...engine.checkpoints.commit, status: 'completed', updatedAt } };
+    }
+    lease?.assertOwned();
+    saveState(stateRoot, {
+      ...state, status: 'committed', commitHash, commitSubject, filesChanged, tasks,
+      artifactSummary: { specFiles }, committedAt: updatedAt, updatedAt, engine,
+    });
+  }
+  return {
+    ok: true, changeId: state.changeId, runId: state.runId, branch: state.branch, commitHash, commitSubject,
+    filesChanged, tasks, specFiles, worktreePath: state.worktreePath, baseSha: state.baseSha, pushed: false,
+    ...(changedBeforeStage ? { changedBeforeStage } : { reconciled: true }),
+    next: '已提交到功能分支；请询问用户是否推送。',
+  };
+}
+
+/** 在持锁后补记「commit 成功但进程来不及写状态」；筛选可恢复运行时只读预检。 */
+export function reconcileCommit(state, options, runtimeConfig, { dryRun = false, lease } = {}) {
+  const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
+  const stateRoot = resolveStateRoot(options, config);
+  const changeId = validateChangeId(state.changeId);
+  if (!dryRun) {
+    lease?.assertOwned();
+    const persisted = loadState(stateRoot, changeId);
+    if (persisted.runId !== state.runId) throw new CliError('INVALID_STATE', '运行记录已更换，不能认领旧提交。');
+    state = persisted;
+  }
+  if ((options.change && options.change !== changeId) || state.engine?.stage !== 'commit') {
+    throw new CliError('INVALID_STATE', '只能对账当前运行的提交阶段。');
+  }
+  const current = assertWorktreeState(state, ['prepared']);
+  if (current.head === state.baseSha) return null;
+  assertReviewPassed(state);
+  return finishCommit(stateRoot, state, current, { dryRun, lease });
+}
+
+/** finalize 仅提交，绝不推送。引擎复用已有锁，CLI 和独立工具自行加锁。 */
+export function finalizeRun(options, runtimeConfig, lease) {
   const config = runtimeConfig ?? readConfig(options.config ? path.resolve(options.config) : CONFIG_PATH);
   const stateRoot = resolveStateRoot(options, config);
   const changeId = validateChangeId(String(options.change || '').trim());
+  if (!lease) return withRunLock(stateRoot, changeId, (owner) => finalizeRun(options, config, owner));
+  lease.assertOwned();
   const state = loadState(stateRoot, changeId);
-  const { dirty } = assertWorktreeState(state, ['prepared', 'committed', 'pushed']);
   assertReviewPassed(state);
-
   if (state.status === 'committed' || state.status === 'pushed') {
-    const head = runGit(state.worktreePath, ['rev-parse', 'HEAD']).stdout.trim();
-    if (head !== state.commitHash) {
-      throw new CliError('HEAD_MISMATCH', `worktree HEAD ${head} 与记录的提交 ${state.commitHash} 不一致。`);
-    }
-    if (dirty) throw new CliError('WORKTREE_DIRTY', '已提交后工作树又有未提交改动；请人工检查后再操作。');
+    assertCurrentCommit(state);
     return {
-      ok: true,
-      alreadyCommitted: true,
-      changeId,
-      branch: state.branch,
-      commitHash: state.commitHash,
-      commitSubject: state.commitSubject,
-      filesChanged: state.filesChanged || [],
-      worktreePath: state.worktreePath,
+      ok: true, alreadyCommitted: true, changeId, branch: state.branch, commitHash: state.commitHash,
+      commitSubject: state.commitSubject, filesChanged: state.filesChanged || [], worktreePath: state.worktreePath,
       next: '已提交；确认后执行 push。',
     };
   }
 
-  const artifacts = inspectArtifacts(state);
-  if (artifacts.tasks.unchecked > 0) {
-    throw new CliError(
-      'UNCHECKED_TASKS',
-      `tasks.md 还有 ${artifacts.tasks.unchecked} 个未勾选任务（已勾选 ${artifacts.tasks.checked} 个）。请先完成并勾选，或在得到用户确认后再提交。`,
-      { tasks: artifacts.tasks, tasksPath: 'openspec/changes/' + changeId + '/tasks.md' },
-    );
+  const current = inspectWorktree(state, { artifacts: true });
+  const { worktreePath, engine } = state;
+  const subject = validateCommitSubject(options['commit-subject'] || engine.commitSubject || `feat: 实现 ${changeId}`);
+  if (candidateTree(worktreePath, current.gitDir) !== engine.reviewTree) {
+    throw new CliError('REVIEW_TREE_MISMATCH', '审查后工作树已有变化，不能直接提交，请先重新独立审查。');
   }
-  if (!dirty) throw new CliError('EMPTY_CHANGE', '工作树没有任何改动，无法提交。');
-  const changedBeforeStage = porcelainSummary(state.worktreePath);
-
-  runGit(state.worktreePath, ['add', '-A']);
-  const staged = runGit(state.worktreePath, ['diff', '--cached', '--name-only', '-z']).stdout
-    .split('\0').filter(Boolean).map((file) => file.replaceAll('\\', '/'));
-  if (staged.length === 0) throw new CliError('EMPTY_CHANGE', '暂存区为空，无法提交。');
-
-  const fallbackSubject = `feat: 实现 ${changeId}`;
-  const subject = validateCommitSubject(options['commit-subject'] ? String(options['commit-subject']) : fallbackSubject);
-  runGit(state.worktreePath, ['commit', '-m', subject], { timeout: 300000 });
-  const commitHash = runGit(state.worktreePath, ['rev-parse', 'HEAD']).stdout.trim();
-  const afterCommit = assertWorktreeState(state, ['prepared']);
-  if (afterCommit.dirty) {
-    // 提交成功但工作区还有剩余改动：记录下事实，不把它算成干净的提交。
-    state.status = 'committed';
-    state.commitHash = commitHash;
-    state.commitSubject = subject;
-    state.committedAt = nowIso();
-    state.filesChanged = staged;
-    state.postCommitDirty = true;
-    state.updatedAt = nowIso();
+  const delivery = checkedDelivery(state, current);
+  lease.assertOwned();
+  runGit(worktreePath, ['add', '-A']);
+  const staged = inspectWorktree(state);
+  if (staged.unstaged || runGit(worktreePath, ['write-tree']).stdout.trim() !== engine.reviewTree) {
+    throw new CliError('REVIEW_TREE_MISMATCH', '暂存时工作树发生变化或实际暂存树与审查凭据不一致，请重新审查。');
+  }
+  lease.assertOwned();
+  // CLI 允许指定合法主题；执行 commit 前先把实际采用的主题写入断点，供意外中断后精确核对。
+  if (subject !== engine.commitSubject) {
+    engine.commitSubject = subject;
+    state.updatedAt = engine.updatedAt = nowIso();
     saveState(stateRoot, state);
-    throw new CliError(
-      'POST_COMMIT_DIRTY',
-      `提交 ${commitHash} 已创建，但提交后工作树仍有改动：${afterCommit.statusText.split(/\r?\n/).join('；')}。未 push，请人工检查。`,
-    );
   }
-
-  state.status = 'committed';
-  state.commitHash = commitHash;
-  state.commitSubject = subject;
-  state.committedAt = nowIso();
-  state.filesChanged = staged;
-  state.tasks = artifacts.tasks;
-  state.artifactSummary = { specFiles: artifacts.specFiles };
-  if (state.engine && typeof state.engine === 'object') {
-    state.engine = { ...state.engine, status: 'committed', stage: 'commit', message: null, commitHash, commitSubject: subject, updatedAt: nowIso() };
-  }
-  state.updatedAt = nowIso();
-  saveState(stateRoot, state);
-  return {
-    ok: true,
-    changeId,
-    runId: state.runId,
-    branch: state.branch,
-    commitHash,
-    commitSubject: subject,
-    filesChanged: staged,
-    tasks: artifacts.tasks,
-    specFiles: artifacts.specFiles,
-    worktreePath: state.worktreePath,
-    baseSha: state.baseSha,
-    changedBeforeStage,
-    pushed: false,
-    next: '已提交到功能分支；请询问用户是否推送。',
-  };
+  runGit(worktreePath, ['commit', '-m', subject], { timeout: 300000 });
+  return finishCommit(stateRoot, state, assertWorktreeState(state, ['prepared']), {
+    lease, delivery, changedBeforeStage: current.summary,
+  });
 }
 
 /**
@@ -644,14 +673,13 @@ export function pushRun(options, runtimeConfig) {
   if (options.confirmed !== true) {
     throw new CliError('CONFIRMATION_REQUIRED', '推送需要用户确认：请先询问用户，确认后再显式传 --confirmed。');
   }
+  return withRunLock(stateRoot, changeId, (lease) => pushLocked(stateRoot, changeId, lease));
+}
+
+function pushLocked(stateRoot, changeId, lease) {
   const state = loadState(stateRoot, changeId);
   assertReviewPassed(state);
-  const { dirty } = assertWorktreeState(state, ['committed', 'pushed']);
-  const head = runGit(state.worktreePath, ['rev-parse', 'HEAD']).stdout.trim();
-  if (!state.commitHash || head !== state.commitHash) {
-    throw new CliError('HEAD_MISMATCH', `worktree HEAD ${head} 与记录的提交 ${state.commitHash || '(无)'} 不一致，拒绝推送。`);
-  }
-  if (dirty) throw new CliError('WORKTREE_DIRTY', '工作树有未提交改动，拒绝推送。');
+  assertCurrentCommit(state);
   if (state.status === 'pushed') {
     return {
       ok: true,
@@ -665,7 +693,9 @@ export function pushRun(options, runtimeConfig) {
   }
   const remoteCheck = runGit(state.worktreePath, ['remote', 'get-url', state.remote], { allowFailure: true });
   if (remoteCheck.status !== 0) throw new CliError('REMOTE_NOT_FOUND', `未找到远端 ${state.remote}，无法推送。`);
-  const pushed = runGit(state.worktreePath, ['push', '-u', state.remote, state.branch], {
+  lease.assertOwned();
+  // 使用已校验的对象 ID，而不是检查后仍可能被别的 Git 进程移动的分支引用。
+  const pushed = runGit(state.worktreePath, ['push', '--', state.remote, `${state.commitHash}:refs/heads/${state.branch}`], {
     allowFailure: true,
     timeout: 300000,
   });
@@ -683,7 +713,10 @@ export function pushRun(options, runtimeConfig) {
   if (state.engine && typeof state.engine === 'object') {
     state.engine = { ...state.engine, status: 'pushed', stage: 'push', message: null, updatedAt: nowIso() };
   }
+  lease.assertOwned();
   saveState(stateRoot, state);
+  // 显式 OID 源无法由 push -u 建立跟踪；保持原有上游配置行为，配置失败不重复推送。
+  runGit(state.worktreePath, ['branch', `--set-upstream-to=refs/remotes/${state.remote}/${state.branch}`, state.branch], { allowFailure: true });
   return {
     ok: true,
     changeId,
@@ -833,7 +866,7 @@ export function runCli(argv) {
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     return 0;
   } catch (error) {
-    const known = error instanceof CliError;
+    const known = error instanceof CliError || ['RUN_IN_PROGRESS', 'LOCK_LOST'].includes(error?.code);
     const payload = {
       ok: false,
       error: {

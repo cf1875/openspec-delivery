@@ -7,11 +7,13 @@
  * finalize；阶段提醒仍以 workflow/phase 事件交给 dsh-pharos，不重复实现通知。
  */
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { runDelivery } from './runtime/engine.mjs'
+import manifest from './package.json' with { type: 'json' }
+import { getDeliveryStatus, runStoredDelivery } from './runtime/delivery.mjs'
 import { createPhaseNotifier } from './runtime/notify.mjs'
-import { createSubagentRunner } from './runtime/runner.mjs'
+import { normalizeRetry } from './runtime/retry.mjs'
 import {
   finalizeRun,
   loadRun,
@@ -19,8 +21,7 @@ import {
   pushArgsRun,
   pushRun,
   readConfig,
-  recordEngineState,
-  statusRun,
+  validateChangeId,
 } from './runtime/lib.mjs'
 
 /** 当前原型的默认三阶段模型。 */
@@ -37,6 +38,7 @@ const DEFAULT_GIT = {
   branchPrefix: 'feat/',
   worktreeRoot: '',
 }
+const DEFAULT_RETRY = normalizeRetry()
 
 function routeSchema(role, title) {
   const defaults = DEFAULT_MODELS[role]
@@ -62,6 +64,12 @@ export const Config = z.object({
     worktreeRoot: z.string().default(DEFAULT_GIT.worktreeRoot).description('worktree 根目录；留空时使用 DSH 状态目录下的隔离目录。'),
   }).default(DEFAULT_GIT).volatile().description('独立 worktree、功能分支与 Git 远端策略。'),
   maxReviewRounds: z.number().default(2).volatile().description('review 失败后的最大返工轮数，必须是 0 到 5 的整数。'),
+  retry: z.object({
+    enabled: z.boolean().default(DEFAULT_RETRY.enabled).description('自动重试可恢复的阶段技术故障。'),
+    maxRetries: z.natural().max(5).default(DEFAULT_RETRY.maxRetries).description('最多自动重试次数（0–5），不含首次执行。'),
+    initialDelaySeconds: z.number().min(1).max(60).step(1).default(DEFAULT_RETRY.initialDelaySeconds).description('首次自动重试等待秒数（1–60）。'),
+    backupOnInterrupt: z.boolean().default(DEFAULT_RETRY.backupOnInterrupt).description('中断时额外备份工作副本改动。'),
+  }).default(DEFAULT_RETRY).volatile().description('阶段技术重试和中断备份，独立于审查返工次数。'),
   linkNodeModules: z.boolean().default(true).volatile().description('是否通过目录 symlink 复用主仓库 node_modules；失败时自动跳过，不降级为 junction。'),
   stateDir: z.string().default('').volatile().description('运行状态与 worktree 存储目录；留空时使用 $DSH_HOME/storages/openspec-delivery。'),
 })
@@ -75,13 +83,10 @@ function normalizeConfig(raw = {}) {
     model: nonEmpty(models[role]?.model, DEFAULT_MODELS[role].model),
     reasoningEffort: models[role]?.reasoningEffort,
   })
-  return {
-    ...readConfig({
-      ...source,
-      models: { planner: route('planner'), developer: route('developer'), reviewer: route('reviewer') },
-    }),
-    subagentProvider: nonEmpty(source.subagentProvider, 'spawn'),
-  }
+  return readConfig({
+    ...source,
+    models: { planner: route('planner'), developer: route('developer'), reviewer: route('reviewer') },
+  })
 }
 
 /** 读取 DSH Schemastery `.volatile()` 引用的普通值。 */
@@ -105,6 +110,38 @@ function getService(context, name) {
     // 可选服务不存在时，插件继续以降级模式运行。
   }
   return context?.[name]
+}
+
+/** Git 在本机执行。不能拿 Host 进程的 cwd 代替会话目录，或把远程路径当作本地路径。 */
+function sessionDirectory(ctx, agent) {
+  if (!agent?.session) return undefined
+  const directory = getService(ctx, 'workingDirectory')
+  if (directory?.host?.(agent.session)) throw new Error('HOST_UNSUPPORTED：请在本地仓库会话中使用 OpenSpec 交付。')
+  return directory?.get?.(agent.session)
+}
+
+function requireRepo(repo) {
+  if (!repo || !path.isAbsolute(repo) || (process.platform === 'win32' && path.parse(repo).root.length === 1)) {
+    throw new Error('REPO_REQUIRED：请通过 repo 指定当前 Git 仓库的绝对路径。')
+  }
+  return repo
+}
+
+/** defineTool 的顶层参数是开放对象。拒绝拼错的 changeId，避免误选仓库内的另一项交付。 */
+function deliveryTarget(ctx, agent, { changeId, repo, ...extra }) {
+  const unknown = Object.keys(extra)
+  if (unknown.length) throw new Error(`INVALID_ARGS：不支持的参数 ${unknown.join(', ')}。`)
+  if (changeId !== undefined) validateChangeId(changeId)
+  if (changeId === undefined && repo === undefined) repo = sessionDirectory(ctx, agent)
+  if (changeId === undefined || repo !== undefined) requireRepo(repo)
+  return { changeId, repo }
+}
+
+function validateModelOverride({ provider, model, reasoningEffort }) {
+  const validId = (id) => typeof id === 'string' && /^(?!-)[^\s"'`\x00-\x1f\x7f]+$/u.test(id)
+  if (!validId(provider) || !validId(model) || (reasoningEffort !== undefined && !validId(reasoningEffort))) {
+    throw new Error('INVALID_MODEL_OVERRIDE：换模型请同时指定 provider 和 model，可选 reasoningEffort，均须为非空 ID。')
+  }
 }
 
 /**
@@ -163,15 +200,17 @@ function createTools(ctx, rawConfig) {
   return [
     defineTool({
       name: 'openspec_delivery_config',
-      description: 'Read the current OpenSpec delivery models, reasoning efforts and Git configuration. This is read-only.',
+      description: 'Read the OpenSpec delivery version, default models, reasoning efforts, retry and Git settings.',
       parameters: {},
       output: jsonOutput,
       async execute() {
         const runtimeConfig = currentConfig()
         return {
+          version: manifest.version,
           models: runtimeConfig.models,
           git: runtimeConfig.git,
           maxReviewRounds: runtimeConfig.maxReviewRounds,
+          retry: runtimeConfig.retry,
           linkNodeModules: runtimeConfig.linkNodeModules,
           subagentProvider: runtimeConfig.subagentProvider,
           orchestration: 'plugin-subagent',
@@ -180,11 +219,11 @@ function createTools(ctx, rawConfig) {
     }),
     defineTool({
       name: 'openspec_delivery_prepare',
-      description: 'Only when the user requests OpenSpec delivery, create an isolated worktree and feature branch for their requirement. On success call openspec_delivery_run with the same changeId. Does not modify the main worktree, commit or push.',
+      description: 'Only for a new OpenSpec delivery: create an isolated worktree and feature branch, then call openspec_delivery_run once with the same changeId. Never repeat prepare to recover.',
       parameters: {
         changeId: { type: 'string', required: true, description: 'Lowercase kebab-case OpenSpec change id.' },
         requirement: { type: 'string', required: true, description: 'The original user requirement text.' },
-        repo: { type: 'string', description: 'Optional absolute Git repository path; defaults to the current process directory.' },
+        repo: { type: 'string', description: 'Absolute Git repository path; defaults to the local DSH session directory.' },
         base: { type: 'string', description: 'Optional base branch or commit.' },
         branch: { type: 'string', description: 'Optional complete feature branch name.' },
         worktree: { type: 'string', description: 'Optional absolute worktree path.' },
@@ -192,11 +231,11 @@ function createTools(ctx, rawConfig) {
         linkNodeModules: { type: 'boolean', description: 'Whether to reuse repository node_modules through a directory symlink.' },
       },
       output: jsonOutput,
-      async execute(args) {
+      async execute(args, exec) {
         return prepareRun({
           change: args.changeId,
           requirement: args.requirement,
-          ...(args.repo ? { repo: args.repo } : {}),
+          repo: requireRepo(args.repo ?? sessionDirectory(ctx, exec?.agent)),
           ...(args.base ? { base: args.base } : {}),
           ...(args.branch ? { branch: args.branch } : {}),
           ...(args.worktree ? { worktree: args.worktree } : {}),
@@ -207,54 +246,54 @@ function createTools(ctx, rawConfig) {
     }),
     defineTool({
       name: 'openspec_delivery_run',
-      description: 'Run a prepared OpenSpec delivery: planning, development, independent review with fixes, then commit on the feature branch. Wait for the result, check openspec_delivery_status and report any blockers. After commit, show the target and commit and ask before pushing. Never merges or archives.',
+      description: 'Run a prepared OpenSpec delivery through review and feature-branch commit. Verify success with openspec_delivery_status. On pause or failure, report and stop; never loop or substitute manual work. Push needs separate confirmation and approval.',
       parameters: {
-        changeId: { type: 'string', required: true, description: 'OpenSpec change id previously created by openspec_delivery_prepare.' },
+        changeId: { type: 'string', description: 'Prepared ID. Omit only with resume=true for the sole resumable run in this repo.' },
+        repo: { type: 'string', description: 'Absolute repo for ID-less resume; defaults to the local DSH session directory.' },
+        resume: { type: 'boolean', description: 'True only on explicit user request to continue a paused run.' },
+        modelOverride: {
+          type: 'object', additionalProperties: false,
+          description: 'Explicitly requested switch for the current stage with resume=true only. If just a model is named, verify a unique provider or ask.',
+          properties: {
+            provider: { type: 'string', required: true },
+            model: { type: 'string', required: true },
+            reasoningEffort: { type: 'string', description: 'Effort ID; omit for the new model default.' },
+          },
+        },
       },
       output: jsonOutput,
-      async execute(args, exec) {
+      async execute({ resume = false, modelOverride, ...target }, exec) {
         if (!exec || !exec.agent) {
           throw new Error('openspec_delivery_run 必须由 DSH Agent 会话调用（缺少 exec.agent）。')
         }
-        const runtimeConfig = currentConfig()
-        const options = { change: args.changeId }
-        const { state } = loadRun(options, runtimeConfig)
-        if (state.status === 'committed' || state.status === 'pushed') {
-          throw new Error(`INVALID_STATE：${state.changeId} 已处于 ${state.status} 状态，不能重复执行主流程；如需推送请使用 openspec_delivery_push。`)
+        if (!resume && target.changeId === undefined) {
+          throw new Error('CHANGE_ID_REQUIRED：新运行必须指定已准备的 changeId。')
         }
-        const updatedAt = state.engine && typeof state.engine.updatedAt === 'string' ? Date.parse(state.engine.updatedAt) : NaN
-        if (state.engine && state.engine.status === 'running' && Number.isFinite(updatedAt) && Date.now() - updatedAt < 15 * 60 * 1000) {
-          throw new Error(`RUN_IN_PROGRESS：${state.changeId} 的交付流程仍在运行中，请等待当前工具调用结束。`)
+        if (modelOverride !== undefined) {
+          if (!resume) throw new Error('INVALID_MODEL_OVERRIDE：只有明确要求手动续跑时才能传入 modelOverride（resume=true）。')
+          validateModelOverride(modelOverride)
         }
-        const spawnAgent = createSubagentRunner({
-          ctx,
-          parent: exec.agent,
-          backendName: runtimeConfig.subagentProvider,
-          log,
+        return runStoredDelivery({
+          ...deliveryTarget(ctx, exec.agent, target), resume, modelOverride,
+          config: currentConfig(), ctx, parent: exec.agent, signal: exec.signal, log,
         })
-        const notify = createPhaseNotifier({ ctx, runId: state.runId, changeId: state.changeId, log })
-        const finalize = async ({ changeId, commitSubject }) => finalizeRun({
-          change: changeId,
-          ...(commitSubject ? { 'commit-subject': commitSubject } : {}),
-        }, runtimeConfig)
-        const onProgress = async (patch) => { recordEngineState(options, runtimeConfig, patch) }
-        return runDelivery({ run: state, spawnAgent, notify, finalize, onProgress, signal: exec.signal, log })
       },
     }),
     defineTool({
       name: 'openspec_delivery_status',
-      description: 'Read one OpenSpec delivery run status, including worktree, branch, commit, dirty state, and task counts. This is read-only.',
+      description: 'Read OpenSpec delivery progress and recovery options. A query never authorizes resume, commit or push.',
       parameters: {
-        changeId: { type: 'string', required: true, description: 'OpenSpec change id.' },
+        changeId: { type: 'string', description: 'Omit to list interrupted runs in this repository.' },
+        repo: { type: 'string', description: 'Absolute repo for listing; defaults to the local DSH session directory.' },
       },
       output: jsonOutput,
-      async execute(args) {
-        return statusRun({ change: args.changeId }, currentConfig())
+      async execute(args, exec) {
+        return getDeliveryStatus({ ...deliveryTarget(ctx, exec?.agent, args), config: currentConfig() })
       },
     }),
     defineTool({
       name: 'openspec_delivery_finalize',
-      description: 'Run the deterministic OpenSpec artifact and task gates, then commit the isolated feature worktree. This never pushes or merges.',
+      description: 'Check OpenSpec review, artifact and task gates, then commit the isolated worktree. Never use as a fallback for a paused or failed run.',
       parameters: {
         changeId: { type: 'string', required: true, description: 'OpenSpec change id.' },
         commitSubject: { type: 'string', description: 'Optional one-line Conventional Commit subject.' },
@@ -330,6 +369,67 @@ function registerWhenAvailable(ctx, serviceName, register) {
   }
 }
 
+const COMMAND_HINT = '<需求> | status [changeId] | resume [changeId] [--provider <id> --model <id> [--effort <id>]]'
+const RUN_GUIDE = [
+  '成功后用同一 changeId 调用 openspec_delivery_status 核实结果。工具不可用、暂停或失败时停止并报告原因和下一步，不要自行循环续跑、重复 prepare 或手动替代。',
+  '提交后列出远端、分支和提交，等待我另行确认推送并通过 DSH 一次性审批。',
+].join('\n')
+
+/** 保留 status / resume 两个子命令；解析失败不能降级为创建新需求。 */
+function commandRequest(ctx, agent, input) {
+  const [verb, ...tokens] = input.split(/\s+/)
+  const action = verb.toLowerCase()
+  if (action !== 'status' && action !== 'resume') {
+    if (verb.startsWith('--') || /^(?:status|resume)(?:[=:：/?]|--)/i.test(verb)) throw new Error('子命令或选项格式错误。')
+    return {
+      label: '交付需求',
+      text: [
+        '请用 OpenSpec 交付插件完成以下新需求。先读取 openspec_delivery_config，再将需求原文和目标仓库绝对路径传给 openspec_delivery_prepare 一次，成功后用同一 changeId 调用 openspec_delivery_run 一次。',
+        RUN_GUIDE, '', input,
+      ].join('\n'),
+    }
+  }
+
+  const args = {}
+  if (tokens.length && !tokens[0].startsWith('-')) args.changeId = validateChangeId(tokens.shift())
+  if (tokens.length) {
+    if (action === 'status') throw new Error('status 只接受一个可选的 changeId。')
+    const fields = new Map([['--provider', 'provider'], ['--model', 'model'], ['--effort', 'reasoningEffort']])
+    const override = {}
+    for (let i = 0; i < tokens.length; i += 2) {
+      const field = fields.get(tokens[i])
+      if (!field || Object.hasOwn(override, field) || !tokens[i + 1]) throw new Error('resume 选项未知、重复或缺少值。')
+      override[field] = tokens[i + 1]
+    }
+    validateModelOverride(override)
+    args.modelOverride = override
+  }
+
+  // 排队前固定本地会话目录；没有目录服务时，仍可由 Agent 补齐明确的绝对路径。
+  let repoGuide = ''
+  if (!args.changeId) {
+    const repo = sessionDirectory(ctx, agent)
+    if (repo !== undefined) args.repo = requireRepo(repo)
+    else repoGuide = '调用时须补充当前仓库的绝对路径 repo；不确定时先问我。'
+  }
+  if (action === 'status') {
+    return {
+      label: '状态查询',
+      text: `请只调用一次 openspec_delivery_status，参数：${JSON.stringify(args)}。${repoGuide}报告进度和可恢复项。只读查询不授权创建交付、续跑、提交或推送。工具不可用或失败时停止并报告，不要手动替代。`,
+    }
+  }
+  args.resume = true
+  return {
+    label: '续跑请求',
+    text: [
+      `请从已有断点续跑 OpenSpec 交付，不要重新 prepare。只调用一次 openspec_delivery_run，参数：${JSON.stringify(args)}。${repoGuide}`,
+      args.modelOverride ? '指定模型仅用于当前中断阶段，不修改默认设置。' : '沿用存档模型，不自行换模型。',
+      '没有可恢复项时报告并停止；有多个候选时列出 changeId，等我选择，不要自行挑选。',
+      RUN_GUIDE,
+    ].join('\n'),
+  }
+}
+
 /** Host loader entry。 */
 export function apply(ctx, rawConfig = {}) {
   normalizeConfig(rawConfig) // 在装载时也校验初始配置。
@@ -343,24 +443,26 @@ export function apply(ctx, rawConfig = {}) {
     try {
       const dispose = getService(commandCtx, 'commands').register({
         name: 'openspec-delivery',
-        description: 'OpenSpec 交付：方案、开发、独立审查并提交到功能分支，推送前确认。',
-        input: { hint: '<需求>' },
+        description: 'OpenSpec 交付：输入新需求、用 status 查进度或用 resume 从断点续跑。推送需另行确认。',
+        input: { hint: COMMAND_HINT },
         recordInput: false,
         handler({ agent, rawInput, signal }) {
-          const requirement = rawInput.trim()
-          if (!requirement) return { kind: 'error', text: '请在 /openspec-delivery 后输入需求。' }
+          const input = rawInput.trim()
+          if (!input) return { kind: 'error', text: `用法：/openspec-delivery ${COMMAND_HINT}` }
           signal.throwIfAborted()
+          let request
+          try {
+            request = commandRequest(commandCtx, agent, input)
+          } catch (error) {
+            return { kind: 'error', text: `${error.message}\n用法：/openspec-delivery ${COMMAND_HINT}` }
+          }
           agent.followup({
             id: randomUUID(),
             role: 'user',
             source: { kind: 'user' },
-            content: [{ type: 'text', text: [
-              '请用 OpenSpec 交付插件完成以下需求。先读取 openspec_delivery_config，再将需求原文和目标仓库绝对路径传给 openspec_delivery_prepare，成功后调用 openspec_delivery_run。',
-              '请用 openspec_delivery_status 核实结果。工具不可用或流程失败时停止并报告，不要手动替代。提交后列出远端、分支和提交，等待我另行确认推送。',
-              '', requirement,
-            ].join('\n') }],
+            content: [{ type: 'text', text: request.text }],
           })
-          return { kind: 'success', text: 'OpenSpec 交付需求已加入当前会话。' }
+          return { kind: 'success', text: `OpenSpec ${request.label}已加入当前会话。` }
         },
       })
       if (typeof dispose === 'function') disposers.push(dispose)

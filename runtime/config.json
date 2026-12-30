@@ -21,5 +21,11 @@
     "worktreeRoot": ""
   },
   "maxReviewRounds": 2,
+  "retry": {
+    "enabled": true,
+    "maxRetries": 2,
+    "initialDelaySeconds": 5,
+    "backupOnInterrupt": false
+  },
   "linkNodeModules": true
 }

@@ -1,8 +1,8 @@
-# 公开发布后续操作记录
+# 早期版本公开发布记录（截至 0.5.1）
 
-这份清单记录 `dsh-openspec-delivery` 的公开发布步骤与当前完成状态。
+以下为首次上架时的历史清单，不代表当前发布状态。后续版本请使用[发布准备清单](PUBLISHING.md)，已上架的插件无需重复提交目录 PR。
 
-## 当前状态
+## 当时的状态
 
 - [x] GitHub 仓库已创建并公开：<https://github.com/cf1875/openspec-delivery>
 - [x] SHA-256 Git 仓库已初始化；`main` 已推送

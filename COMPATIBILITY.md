@@ -1,11 +1,23 @@
 # Compatibility and verification
 
-## Verified locally for 0.6.0 (unreleased)
+## Local verification for 0.7.0
 
-- DSH runtime: `0.4.0-rc.1`;
+- DSH Desktop `0.4.0-rc.1` and `0.4.0-rc.2`: verified local link activation, configuration reads, delivery status queries and settings page registration. These checks do not exercise real model requests or UI writes.
 - Host smoke tests with the shipped Schemastery and `defineTool` implementations: native command forwarding, no skill registration, seven tools, volatile model settings and cleanup. The tests use an isolated registry, not a live installation.
-- `npm test` covers the settings data interface, per-stage reasoning IDs, defaults, run snapshots, fixes and re-review, CLI operations in temporary repositories, Git gates and notification adapters.
+- Installed the same local `0.7.0` tarball in two isolated npm projects, one with `@deepseek-ai/dsh-tools@0.4.0-rc.1` and one with `0.4.0-rc.2`. Each resolved the existing peer without a second copy, registered seven tools and returned the plugin version from `openspec_delivery_config`.
+- `npm test` covers settings persistence, per-stage efforts, retry budgets, cancellation, simulated crashes and model failures, partial development with real Git worktrees, SHA-1/SHA-256 review tree checks, fixes and re-review, commit reconciliation and notifications. These tests do not send requests to model providers.
 - `npm pack --dry-run`: includes the Host and Client, `cordis.patch.yml`, `runtime/` modules and CLI configuration, locale, icon and license. No skill or test files are shipped.
+
+## DSH 0.4.0-rc.1 → 0.4.0-rc.2
+
+The installed upgrade index lists no migration for this step. The plugin still uses `subagents.startActivation()` with `delivery: 'caller'`, `cwd` and `agentOptions`, and calls `dispose()` to cancel published activations. No settings or checkpoint migration is required.
+
+`engines.dsh` and the `@deepseek-ai/dsh-tools` peer both use `^0.4.0-rc.1`. The exact `0.4.0-rc.2` development dependency selects the Host test baseline for contributors, not a minimum DSH version for users. The `@deepseek-ai/schemastery` peer stays at `^3.21.0`.
+
+## Upgrade from 0.6.x
+
+- Existing settings retain their values. New deliveries snapshot retry options; missing retry settings use the documented defaults. `status` is read-only. `resume` starts a fresh subagent at a verified checkpoint, not a new worktree.
+- Old prepared runs need sufficient upstream records and an intact worktree, branch, base commit and OpenSpec artifacts. A missing review tree requires fresh review before a new commit. The plugin never infers that missing files were delivered.
 
 ## Upgrade from 0.5.x
 
@@ -14,7 +26,7 @@
 
 ## Not yet verified
 
-- Clean-profile installation and upgrade from `0.5.1` to `0.6.0`;
+- Clean-profile installation and npm upgrade from `0.6.0` to `0.7.0`;
 - Real end-to-end subagent delivery through a new Session (planner / developer / reviewer with real models);
 - Live `workflow/phase` delivery to `dsh-pharos` after reloading the updated plugin;
 - Plugin Manager visual rendering in English and Chinese;

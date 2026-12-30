@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OpenSpec delivery",
-    "description": "Enter /openspec-delivery <requirement> or ask the assistant to use OpenSpec delivery. Choose a model and reasoning effort for planning, development and independent review. After review passes, the plugin commits to a separate feature branch and waits for confirmation before pushing. It never merges or archives automatically. Optional stage notifications use dsh-pharos."
+    "description": "Start with /openspec-delivery <requirement>. Choose models and reasoning efforts for planning, development and independent review. Configure retries, check progress with status and resume interrupted work in the original worktree with resume. The plugin commits to a feature branch after review and waits for confirmation before pushing."
   }
 }

@@ -12,6 +12,9 @@
 |---|---|
 | `prompts.mjs` | planner / developer / reviewer 的阶段提示词与 JSON 返回协议 |
 | `engine.mjs` | 插件自有阶段状态机：planner → developer → reviewer（可返工）→ 确定性提交 |
+| `delivery.mjs` / `lease.mjs` | 按仓库查找断点、独占执行、处理旧状态和提交对账 |
+| `retry.mjs` | 异常分类、是否精简上下文、重试预算和退避时间 |
+| `git-guard.mjs` / `backup.mjs` | 工作树身份与候选提交树校验、可选本地补丁 |
 | `runner.mjs` | 把引擎的 `spawnAgent` 接到 DSH `ctx.subagents.startActivation()`，按阶段传模型与可选推理级别 |
 | `notify.mjs` | 广播 `dsh-pharos` 订阅的 `workflow/phase` 阶段事件（不实现 Toast/Webhook） |
 | `cli.mjs` / `lib.mjs` | 确定性的 Git 与门禁：建 worktree/分支、校验 OpenSpec 产物、提交、确认后推送、状态读写 |
@@ -38,6 +41,8 @@
 
 其它配置：`maxReviewRounds`（默认 2，即最多 3 轮 review）、`git.remote` / `git.baseBranch` / `git.branchPrefix` / `git.worktreeRoot`、`linkNodeModules`、`stateDir`、`subagentProvider`（默认 `spawn`）。
 
+「异常恢复」设置按交付快照生效：`retry.enabled` 默认 `true`，`retry.maxRetries` 默认 2（0–5，不含首次尝试），`retry.initialDelaySeconds` 默认 5（1–60 秒），`retry.backupOnInterrupt` 默认 `false`。自动重试不是审查返工，每阶段、每轮单独计数。关闭自动重试仍能手动恢复。
+
 - 要换模型或推理级别：在设置页保存，或直接改 Host Config；下一次 `openspec_delivery_prepare` 生效。已创建的运行继续使用快照。
 - CLI：在 `config.json` 配置 `models.<role>.provider`、`model` 和可选的 `reasoningEffort`。
 - `agentOptions` 包含 `provider`、`model` 和显式选择的 `reasoningEffort` 档位 ID，而不是 API 参数值。选「模型默认」时快照省略该字段，启动子代理时以 `undefined` 清除同模型父会话的档位。无效路由或不支持的档位会被 DSH LLM runtime 拒绝。
@@ -57,7 +62,22 @@
 3. review 通过后由插件直接调用确定性 `finalize` 提交到功能分支（**不会 push**），然后在会话里告诉你分支、提交、审查结果；手工 finalize 也必须具备本次 reviewer 的通过记录，不能绕过独立审查；
 4. **你明确同意推送**之后，才用 `openspec_delivery_push`（`confirmed: true`）推远端；Host 工具还会调用 DSH Approval service 请求一次性用户审批，两个门禁都通过后才执行；之后会再次确认 `status: pushed`。
 
-默认会**问到用户**的地方只有：推送确认。需求不明确时，流程会让 planner 把假设写进 `design.md`，并把需要确认的问题放在返回值 `openQuestions` 里，不会在无人值守的流程里停下来等。
+需求不明确时，planner 在 `design.md` 中记录假设，并用 `openQuestions` 列出问题。交付阻塞或自动重试耗尽后暂停；推送始终需要单独确认。
+
+## 中断和接管
+
+```text
+/openspec-delivery status [changeId]
+/openspec-delivery resume [changeId] [--provider <id> --model <id> [--effort <id>]]
+```
+
+- `status` 只读；无 ID 时按当前仓库列出已有断点的未提交交付。`resume` 无 ID 时仅接管唯一可恢复项；多个候选时返回列表，不能自动选择。无仓库路径时应提供 ID 或明确的仓库绝对路径。对应 Host 工具 `openspec_delivery_status` 和 `openspec_delivery_run`（恢复须显式 `resume: true`）。已有断点不再用 `prepare`；普通 `run` 也不会重启已中断的交付。
+- Host 默认回执仅展示当前进度与必要摘要，优先展示阻塞问题；`omitted` 指明被省略的列表项数，`stateFile` 指向原始记录。CLI 的 `status` 仍可查看详细历史，接管时使用完整断点而非对话中的摘录。
+- `--provider` 和 `--model` 必须成对指定，`--effort` 可选；仅覆盖此次接管的当前阶段及其自动重试，后续阶段和设置不变。没有提供新的推理档位时，采用新模型默认值。
+- 遇到 HTTP 429、超时、网络故障或临时服务端错误，按配置指数退避，若提供 `Retry-After` 则至少等待相应时间。服务端要求等待超过 5 分钟时暂停。原因不明的 HTTP 400、上下文过长、空输出、无效 JSON 最多自动精简重试一次；明确的模型/参数/鉴权问题、拒绝、取消、未知错误不自动重试。
+- 每次重试都新建子代理，保留原 worktree，不接回旧对话。开发/返工先核对已勾选和未勾选任务、暂存/未暂存/未跟踪的实际文件、已有测试和上轮意见，再补全和验证。审查中断只重新执行本轮独立审查。正常未通过才消耗业务返工轮数；达到上限后先人工处理，再续跑本轮审查。
+- 重启后用 `resume` 重新检查工作副本。若正在退避时进程退出，恢复会延续剩余等待和已用预算；已暂停后由用户明确恢复会获得新的技术重试预算。`running` 的旧版记录没有进程锁，15 分钟内仍有进度的暂不接管。断点或方案证据不足时拒绝恢复，不会静默从头开始。
+- 开启备份后，捕获到开发/返工异常或取消时，额外将相对基准的 Git 二进制差异写到状态目录 `backups/<changeId>/`（最多 32 MiB），同一份内容复用路径。不包含未跟踪的忽略项，已受 Git 管理或强制暂存的文件仍可能包含敏感内容。不会自动应用，备份失败会提示；断电或进程崩溃时不能保证另存成功。补丁不是完整工作目录或独立暂存区的副本，勿删除原工作树。
 
 ## 阶段与门禁
 
@@ -77,15 +97,16 @@
 子代理与引擎的契约：
 
 - 每个阶段启动一个独立的 DSH subagent 会话，使用当前调用 Agent 作为父级（`delivery: 'caller'`，结果直接返回给插件，不往父会话注入完成通知）；子代理的 provider/model 来自 `models.<role>`；
-- 子代理最后一条回复必须只输出一个 ` ```json ` 代码块；`engine.mjs` 解析并校验为结构化结果（planner 的 `summary/commitSubject/artifacts/assumptions/openQuestions`、developer 的 `status/summary/changedFiles/tests/blockers`、reviewer 的 `verdict/summary/issues/checks/tasksRemaining`）。解析失败按该阶段 `failed` 停止，不会误提交；
-- 子代理以父 Agent 的 cwd 启动，提示词要求所有写入使用工作副本绝对路径，不得写主仓库；
-- `activation.result` 结算后调用幂等的 `dispose()` 释放容量；释放失败只记日志，不覆盖结果。
+- 子代理最后一条回复只输出一个 JSON 代码块；`engine.mjs` 解析并校验为结构化结果（planner 的 `summary/commitSubject/artifacts/assumptions/openQuestions`、developer 的 `status/summary/changedFiles/tests/blockers`、reviewer 的 `verdict/summary/issues/checks/tasksRemaining`）。非法输出不能推动阶段；
+- 子代理请求显式传入工作副本 `cwd`，提示词仍要求使用工作副本内的绝对路径，不得写主仓库；
+- 取消时主动调用已启动子代理的 `dispose()` 并等待清理；正常结算也释放容量。
 
 `cli.mjs finalize` 的确定性检查（不通过就不提交）：
 
 - `openspec/changes/<changeId>/` 下必须有 `.openspec.yaml`、`proposal.md`、`design.md`、`tasks.md`、至少一份 `specs/**/spec.md`；
-- 运行状态必须包含本插件 reviewer 写入的 `reviewPassed: true`、`review.verdict=pass` 与 `review.tasksRemaining=0`；直接手工 finalize 或伪造 `confirmed` 不能绕过该门禁；
-- `tasks.md` 里不能有未勾选的 `- [ ]` 任务，复选框格式必须是 `- [x] …`（不是 `- [X]` 等）；
+- 运行状态必须包含本插件 reviewer 写入的 `reviewPassed: true`、`review.verdict=pass` 与 `review.tasksRemaining=0`，不得有阻塞问题或失败检查；直接手工 finalize 或伪造 `confirmed` 不能绕过该门禁；
+- 审查前后以临时索引计算完整候选 Git 树，须与暂存树和实际提交内容一致。提交前内容变化时恢复会退回独立审查；已有提交仅在父提交、内容、消息、分支及工作树均通过核验后补记；
+- `tasks.md` 里不能有未勾选的 `- [ ]` 任务，支持 `- [x]` 与 `- [X]`；
 - 本次必须有实际改动；commit message 必须是单行 Conventional Commit、不能带正文/引号/反引号/`$`；本仓库记忆要求禁止 Co-Authored-By；
 - CLI `push` 必须带 `--confirmed`；Host `openspec_delivery_push` 还必须获得 DSH Approval service 的 `allowed-once`；只能推功能分支，不 force push、不合并基准分支、不推主分支、不归档 OpenSpec change。
 
@@ -129,7 +150,8 @@ Review 门禁：reviewer 返回 `verdict`、`issues`、`checks`、`tasksRemainin
 
 状态目录：`$DSH_HOME\storages\openspec-delivery\`
 
-- `runs/<changeId>.json`：需求、模型、worktreePath、branch、baseSha、`status`（`prepared → committed → pushed`）、`engine`（编排进度：`status` / `stage` / `reviewRound` / `review` / `commitHash` 等）、`commitHash` 等；
+- `runs/<changeId>.json`：需求、模型、重试配置快照、worktreePath、branch、baseSha、`status`（`prepared → committed → pushed`）、`engine`（`stage` 是下一步；`checkpoints` 按阶段和轮次保存进度、尝试次数及模型；另有 `reviewRound`、`lastError`、`nextRetryAt`、`reviewTree` 等）；
+- `runs/<changeId>.lock/`：当前写入者的进程标记和心跳，退出时自动释放；确认本机进程已退出的残留锁才会自动接管；
 - `worktrees/...`：隔离工作副本。
 
 ```powershell
@@ -149,7 +171,7 @@ node $cli push --change <changeId> --confirmed
 node $cli finalize --change <changeId> --commit-subject "feat: 中文一行"
 ```
 
-状态机的 `status`：`prepared → committed → pushed`；引擎的 `engine.status`：`running` / `ready-to-push` / `needs-human` / `failed` / `commit-failed` / `cancelled` / `committed` / `pushed`。`status` 命令会把 `engineStatus` 与 `stage` 提升到顶层便于读取。
+状态机的 `status`：`prepared → committed → pushed`；引擎的 `engine.status`：`running` / `paused` / `ready-to-push` / `needs-human` / `failed`（旧版）/ `commit-failed` / `cancelled` / `committed` / `pushed`。`status` 命令会把 `engineStatus` 与 `stage` 提升到顶层。Host 的查询还会核对现场，提供 `resume` 可用性；已无运行锁的中途退出可显示 `interrupted`。
 
 常见错误码：
 `INVALID_CHANGE_ID` / `STATE_EXISTS` / `BRANCH_EXISTS` / `CHANGE_EXISTS` / `ARTIFACTS_INCOMPLETE` / `UNCHECKED_TASKS` / `EMPTY_CHANGE` / `CONFIRMATION_REQUIRED` / `WORKTREE_DIRTY` / `HEAD_MISMATCH` / `PUSH_FAILED` / `ALREADY_PUSHED` / `INVALID_STATE` / `RUN_IN_PROGRESS`。错误都在 stdout JSON 的 `error.code` / `error.message`。
@@ -158,7 +180,7 @@ node $cli finalize --change <changeId> --commit-subject "feat: 中文一行"
 
 - **不是完全无人值守**：review 通过后会自动 commit，但 push 永远要你确认；review 多轮仍不过会停在 `needs-human`。这是有意的。
 - **不能自动合并、归档、建 PR**。它交付的是已审查并推送的功能分支，合入由你决定。
-- **无自动断点恢复**：中断或失败后保留 worktree 与状态；可以人工修复后 `finalize`，或在 `status` 仍为 `prepared` 时重新调用 `openspec_delivery_run`（会从方案阶段重跑）。`engine.status === 'running'` 且 15 分钟内更新过的运行会被拒绝并发重跑（`RUN_IN_PROGRESS`）。
+- **恢复不等于撤销**：新代理可核对落盘改动，不能恢复旧代理未保存的思路，也不能自动撤销外部副作用。运行锁只协调使用同一插件状态目录的流程，不会阻止外部编辑器或人手修改文件。
 - **review 是“模型只读”而不是沙箱**：reviewer 可能被 prompt 禁止改文件，但它运行在完整工具面下；确定性门禁（产物存在、tasks 勾选、commit 格式、push 确认）在 CLI 里，review 本身的质量取决于模型与它真正跑了哪些检查。
 - **依赖环境**：DSH `0.4.0-rc.1+` 且 profile 提供 `subagents` 服务（默认 `spawn` 后端）；目标仓库需要 `openspec/` 目录；Git 需要本地 `user.name`/`user.email` 和可推送的 `origin`。
 - **shell 引号**：commit subject 不能包含双引号、反引号或 `$`；planner 生成的非法 subject 会回退为 `feat: 实现 <changeId>`，并由 CLI 再校验一次。
@@ -171,6 +193,7 @@ node $cli finalize --change <changeId> --commit-subject "feat: 中文一行"
 ```powershell
 cd E:\MyRepository\dsh-openspec-delivery
 npm test
+npm run test:host
 ```
 
 测试覆盖工作区隔离、提交和推送门禁、状态迁移、阶段顺序与模型路由、开发返工与复审、异常和取消、子代理接口与阶段通知。
