@@ -5,9 +5,12 @@ import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
+import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 import { Config, apply } from '../../index.js'
 import manifest from '../../package.json' with { type: 'json' }
 import { loadState, saveState } from '../lib.mjs'
+import { DEFAULT_NOTIFICATIONS } from '../notify.mjs'
 
 function mount(config, extraServices = {}) {
   const tools = new Map()
@@ -29,7 +32,9 @@ test('Host 使用真实 Config 和 defineTool；同一工具每次读取 volatil
   const tool = tools.get('openspec_delivery_config')
   const original = await tool.execute({})
   assert.equal(original.version, manifest.version)
-  assert.deepEqual(original.retry, { enabled: true, maxRetries: 2, initialDelaySeconds: 5, backupOnInterrupt: false })
+  assert.deepEqual(original.retry, { enabled: true, maxRetries: 3, initialDelaySeconds: 10, backupOnInterrupt: false })
+  assert.equal(original.maxReviewRounds, 3)
+  assert.deepEqual(original.git, { remote: 'origin', baseBranch: '', branchPrefix: 'feat/', worktreeRoot: '' })
   assert.equal(original.models.planner.reasoningEffort, 'high')
   assert.ok(!Object.hasOwn(original.models.developer, 'reasoningEffort'))
   live = { ...live, planner: { ...live.planner, reasoningEffort: 'max' } }
@@ -43,6 +48,80 @@ test('Host 使用真实 Config 和 defineTool；同一工具每次读取 volatil
   await assert.rejects(tool.execute({}), /maxRetries/)
   dispose()
   assert.equal(tools.size, 0)
+})
+
+test('通知偏好与旧配置兼容，枚举与布尔值严格校验，七个工具不依赖 Web 服务', async t => {
+  const config = Config({})
+  let prefs = config.notifications.get()
+  const { tools, dispose } = mount({ ...config, notifications: { get: () => prefs } })
+  t.after(dispose)
+  const read = () => tools.get('openspec_delivery_config').execute({})
+  assert.deepEqual((await read()).notifications, DEFAULT_NOTIFICATIONS)
+  assert.equal(Config({ notifications: { mode: 'builtin' } }).notifications.get().inAppOnly, true)
+  for (const mode of ['pharos', 'off', 'builtin']) {
+    prefs = Config({ notifications: { mode, inAppOnly: false, retry: true, developerDone: false } }).notifications.get()
+    assert.deepEqual((await read()).notifications, { ...DEFAULT_NOTIFICATIONS, mode, inAppOnly: false, retry: true, developerDone: false })
+  }
+  for (const notifications of [{ mode: 'unknown' }, { retry: 1 }, { deliveryDone: 'false' }, { inAppOnly: 'true' }]) {
+    assert.throws(() => Config({ notifications }))
+  }
+})
+
+test('通知入口由 Host 注册与清理；路由挂载失败不阻止工具加载', t => {
+  const routes = new Set()
+  const { dispose } = mount(Config({}), { webServer: { register(route) { routes.add(route); return () => routes.delete(route) } } })
+  assert.equal(routes.size, 1)
+  assert.equal([...routes][0].auth, 'required')
+  dispose()
+  assert.equal(routes.size, 0)
+  const failed = mount(Config({}), { webServer: { register() { throw new Error('not available') } } })
+  t.after(failed.dispose)
+  assert.equal(failed.tools.size, 7)
+})
+
+test('真实 Cordis 热重载后旧路由和工具全部释放，重新加载可复用同一路径', async t => {
+  const fromTools = createRequire(import.meta.resolve('@deepseek-ai/dsh-tools'))
+  const { Context } = await import(pathToFileURL(fromTools.resolve('@deepseek-ai/cordis')))
+  const ctx = new Context()
+  t.after(() => ctx.fiber.dispose())
+  const routes = new Set(), tools = new Set()
+  ctx.provide('webServer', { register({ path }) {
+    if (routes.has(path)) throw new Error('duplicate route')
+    routes.add(path)
+    return () => routes.delete(path)
+  } })
+  ctx.provide('tools', { register(tool) { tools.add(tool); return () => tools.delete(tool) } })
+  for (let i = 0; i < 2; i++) {
+    const fiber = await ctx.plugin({ Config, apply }, {})
+    assert.equal(routes.size, 1)
+    assert.equal(tools.size, 7)
+    await fiber.dispose()
+    assert.equal(routes.size, 0)
+    assert.equal(tools.size, 0)
+  }
+})
+
+test('重组期间路由短暂重叠时重新挂载，已释放的实例不会再次注册', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let attempts = 0, mounted = false
+  const server = { register() {
+    if (++attempts === 1) throw new Error('webserver: duplicate exact route')
+    mounted = true
+    return () => { mounted = false }
+  } }
+  const fixture = mount(Config({}), { webServer: server })
+  const status = async () => (await fixture.tools.get('openspec_delivery_config').execute({})).builtinStreamStatus
+  assert.equal(await status(), 'duplicate-route')
+  t.mock.timers.tick(500)
+  assert.equal(await status(), 'waiting')
+  assert.equal(mounted, true)
+  fixture.dispose()
+  assert.equal(mounted, false)
+  attempts = 0
+  mount(Config({}), { webServer: server }).dispose()
+  t.mock.timers.tick(10_000)
+  assert.equal(attempts, 1)
+  assert.equal(mounted, false)
 })
 
 test('retry 字段补全默认值，次数与秒数仅接受范围内整数', () => {

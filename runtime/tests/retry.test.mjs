@@ -4,8 +4,10 @@ import { classifyFailure, normalizeRetry, retryDelayMs } from '../retry.mjs';
 import { developerPrompt, plannerPrompt, reviewerPrompt } from '../prompts.mjs';
 
 test('重试配置采用独立的默认值；显式关闭与上下界不被覆盖', () => {
-  const defaults = { enabled: true, maxRetries: 2, initialDelaySeconds: 5, backupOnInterrupt: false };
+  const defaults = { enabled: true, maxRetries: 3, initialDelaySeconds: 10, backupOnInterrupt: false };
   assert.deepEqual(normalizeRetry(), defaults);
+  const previous = { ...defaults, maxRetries: 2, initialDelaySeconds: 5 };
+  assert.deepEqual(normalizeRetry(previous), previous);
   assert.notEqual(normalizeRetry(), normalizeRetry());
   const off = { enabled: false, maxRetries: 0, initialDelaySeconds: 1, backupOnInterrupt: true };
   assert.deepEqual(normalizeRetry(off), off);
@@ -81,7 +83,7 @@ test('网络、超时、限流、暂时性服务错误按指数退避，归一�
     assert.equal(failure.maxRetries, undefined);
     assert.deepEqual(classifyFailure(failure), failure);
   }
-  assert.deepEqual([1, 2, 3].map(n => retryDelayMs(normalizeRetry(), {}, n)), [5000, 10000, 20000]);
+  assert.deepEqual([1, 2, 3].map(n => retryDelayMs(normalizeRetry(), {}, n)), [10000, 20000, 40000]);
 });
 
 test('Retry-After 支持普通及标准响应头、HTTP 日期、DSH providerRetryAfterMs 和脱敏诊断', t => {
@@ -99,7 +101,7 @@ test('Retry-After 支持普通及标准响应头、HTTP 日期、DSH providerRet
     const failure = classifyFailure({ httpStatus: 429, ...data });
     assert.equal(failure.retryAfterMs, 15000, JSON.stringify(data));
     assert.equal(retryDelayMs(normalizeRetry(), failure, 1), 15000);
-    assert.equal(retryDelayMs(normalizeRetry(), failure, 3), 20000);
+    assert.equal(retryDelayMs(normalizeRetry(), failure, 3), 40000);
     assert.deepEqual(classifyFailure(failure), failure);
   }
   assert.equal(classifyFailure({ httpStatus: 503, retryAfter: '300' }).retryable, true);

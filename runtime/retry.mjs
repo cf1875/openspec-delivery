@@ -4,7 +4,7 @@ export function normalizeRetry(input = {}) {
     throw Object.assign(new Error(message), { code: 'CONFIG_INVALID' })
   }
   if (!input || typeof input !== 'object' || Array.isArray(input)) invalid('retry 必须是配置对象。')
-  const { enabled = true, maxRetries = 2, initialDelaySeconds = 5, backupOnInterrupt = false } = input
+  const { enabled = true, maxRetries = 3, initialDelaySeconds = 10, backupOnInterrupt = false } = input
   if (typeof enabled !== 'boolean') invalid('retry.enabled 必须是布尔值。')
   if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 5) invalid('retry.maxRetries 必须是 0-5 的整数。')
   if (!Number.isInteger(initialDelaySeconds) || initialDelaySeconds < 1 || initialDelaySeconds > 60) {

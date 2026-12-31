@@ -28,8 +28,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CliError, assertWorktreeState, candidateTree, checkCommit, runGit, trimForError } from './git-guard.mjs';
 import { withRunLock } from './lease.mjs';
+import { DEFAULT_MAX_REVIEW_ROUNDS } from './engine.mjs';
 import { blockingIssues } from './prompts.mjs';
 import { normalizeRetry } from './retry.mjs';
+import { normalizeNotifications } from './notify.mjs';
 
 export { CliError, runGit };
 
@@ -119,9 +121,9 @@ function normalizeConfig(parsed, configPath) {
     };
   }
   const git = input.git && typeof input.git === 'object' && input.git !== null ? input.git : {};
-  const maxReviewRounds = input.maxReviewRounds === undefined ? 2 : input.maxReviewRounds;
+  const maxReviewRounds = input.maxReviewRounds === undefined ? DEFAULT_MAX_REVIEW_ROUNDS : input.maxReviewRounds;
   if (!Number.isInteger(maxReviewRounds) || maxReviewRounds < 0 || maxReviewRounds > 5) {
-    throw new CliError('CONFIG_INVALID', 'maxReviewRounds 必须是 0-5 的整数（默认 2，即最多返工 2 次）。');
+    throw new CliError('CONFIG_INVALID', `maxReviewRounds 必须是 0-5 的整数（默认最多返工 ${DEFAULT_MAX_REVIEW_ROUNDS} 次）。`);
   }
   return {
     configPath: configPath ?? null,
@@ -135,6 +137,7 @@ function normalizeConfig(parsed, configPath) {
     },
     maxReviewRounds,
     retry: retrySnapshot(input.retry),
+    notifications: normalizeNotifications(input.notifications),
     subagentProvider: subagentBackend(input.subagentProvider),
     linkNodeModules: input.linkNodeModules !== false,
   };
@@ -283,7 +286,7 @@ function listFilesRecursive(root, depth = 0) {
 }
 
 /** 统计 tasks.md 的勾选状态。 */
-function taskCounts(tasksFile) {
+export function taskCounts(tasksFile) {
   const text = readFileSync(tasksFile, 'utf8');
   const checked = (text.match(/^\s*-\s*\[[xX]\]/gm) || []).length;
   const unchecked = (text.match(/^\s*-\s*\[ \]/gm) || []).length;
@@ -529,7 +532,7 @@ function assertReviewPassed(state) {
   if (legacy) return;
   const validTree = typeof engine.reviewTree === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(engine.reviewTree);
   const validStage = engine.stage === 'commit' && Number.isInteger(engine.reviewRound)
-    && engine.reviewRound >= 1 && engine.reviewRound <= (state.maxReviewRounds ?? 2) + 1;
+    && engine.reviewRound >= 1 && engine.reviewRound <= (state.maxReviewRounds ?? DEFAULT_MAX_REVIEW_ROUNDS) + 1;
   if (!validTree || (state.status === 'prepared' && !validStage)) {
     throw new CliError('REVIEW_REQUIRED', '缺少提交阶段的独立审查树凭据，请先通过 openspec_delivery_run 重新审查。');
   }

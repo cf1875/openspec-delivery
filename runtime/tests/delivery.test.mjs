@@ -64,6 +64,7 @@ function fixture(t, retry = {}) {
 test('开发一半 400 → 新代理接管原现场 → 重试耗尽 → 跨会话换模型续跑、独立审查、只提交一次', async t => {
   const f = fixture(t, { backupOnInterrupt: true })
   const { repo, tree, config, changeId, calls, notifications } = f
+  config.notifications = { mode: 'pharos', retry: true, progress: true }
   const partial = 'export function api(value) {\n'
   const first = await f.run(spec => {
     if (spec.label.endsWith(':planner')) { f.artifacts(); return plan }
@@ -88,6 +89,7 @@ test('开发一半 400 → 新代理接管原现场 → 重试耗尽 → 跨会�
   assert.match(calls[2].prompt[0].text, /service\.js/)
   assert.match(calls[2].prompt[0].text, /验证断点接管/)
   assert.ok(notifications.some(n => n.name === 'workflow/phase' && /400/.test(n.title) && /1\/1/.test(n.title)))
+  assert.equal(notifications.filter(n => /已勾选 1\/2/.test(n.title)).length, 1)
   const paused = f.status()
   assert.equal(paused.resume.stage, 'development')
   assert.equal(paused.lock.active, false)
@@ -107,6 +109,8 @@ test('开发一半 400 → 新代理接管原现场 → 重试耗尽 → 跨会�
   assert.equal((await f.run(() => assert.fail())).status, 'resume-required')
   const override = { provider: 'other', model: 'replacement', reasoningEffort: 'max' }
   config.models.reviewer.model = 'changed-after-prepare'
+  const phasesBeforeResume = notifications.length, builtin = []
+  config.notifications = { mode: 'builtin' }
   const done = await f.run(spec => {
     if (spec.label.endsWith(':developer')) {
       assert.equal(readFileSync(path.join(tree, 'api.js'), 'utf8'), partial)
@@ -115,8 +119,12 @@ test('开发一半 400 → 新代理接管原现场 → 重试耗尽 → 跨会�
       return dev
     }
     return pass
-  }, { changeId: undefined, repo, resume: true, modelOverride: override, parent: { id: 'new-session' } })
+  }, { changeId: undefined, repo, resume: true, modelOverride: override, parent: { session: { id: 'new-session' } }, publish: n => builtin.push(n) })
   assert.equal(done.status, 'ready-to-push', JSON.stringify(done))
+  assert.deepEqual(builtin.map(n => n.kind), ['developerDone', 'reviewerDone', 'deliveryDone'])
+  assert.deepEqual(builtin.map(n => n.childId), ['test-4', 'test-5', undefined])
+  assert.ok(builtin.every(n => n.sessionId === 'new-session' && n.backgroundOnly))
+  assert.equal(notifications.length, phasesBeforeResume)
   assert.deepEqual(calls.slice(3).map(c => c.label.split(':')[1]), ['developer', 'reviewer-1'])
   assert.deepEqual(calls[3].agentOptions, override)
   assert.equal(calls[4].agentOptions.model, paused.models.reviewer.model)
@@ -171,6 +179,8 @@ test('状态查询只发摘要，保留尾部阻塞问题和完整记录位置�
 test('同一交付拒绝并发，审查 400 后重启只审查；审查过程中改动需再次审查', async t => {
   const f = fixture(t, { enabled: false })
   const { tree, config, changeId } = f
+  const notices = []
+  const publish = n => notices.push(n)
   let blockedByLock
   const stopped = await f.run(async spec => {
     if (spec.label.endsWith(':planner')) {
@@ -183,7 +193,10 @@ test('同一交付拒绝并发，审查 400 后重启只审查；审查过程中
       return dev
     }
     return http400
-  })
+  }, { publish })
+  assert.deepEqual(notices.map(n => n.kind), ['plannerDone', 'developerDone', 'failure'])
+  assert.equal(notices.at(-1).backgroundOnly, false)
+  assert.equal(f.notifications.length, 0)
   assert.equal(blockedByLock, 'RUN_IN_PROGRESS')
   assert.equal(stopped.stage, 'review')
   const state = loadState(config.stateDir, changeId)
@@ -202,9 +215,29 @@ test('同一交付拒绝并发，审查 400 后重启只审查；审查过程中
   const before = readFileSync(f.stateFile, 'utf8')
   assert.equal(f.status().resume.available, true)
   assert.equal(readFileSync(f.stateFile, 'utf8'), before)
-  const recovered = await f.run(() => assert.fail(), { resume: true })
+  const recovered = await f.run(() => assert.fail(), { resume: true, publish })
+  assert.equal(notices.at(-1).kind, 'deliveryDone')
+  assert.match(notices.at(-1).zh, /等待.*确认推送/)
   assert.equal(recovered.reconciled, true)
   assert.equal(recovered.commitHash, done.commitHash)
   assert.equal(f.calls.length, 5)
+  assert.equal(f.status().status, 'committed')
+})
+
+test('交付中途关闭提醒立即停止分发，不影响子代理、提交或门禁', async t => {
+  const f = fixture(t)
+  const sent = []
+  const result = await f.run(spec => {
+    if (spec.label.endsWith(':planner')) { f.artifacts(); return plan }
+    if (spec.label.endsWith(':developer')) {
+      f.config.notifications = { mode: 'off' }
+      write(f.tree, f.tasks, '- [x] completed\n')
+      return dev
+    }
+    return pass
+  }, { publish: item => sent.push(item) })
+  assert.equal(result.status, 'ready-to-push')
+  assert.deepEqual(sent.map(n => n.kind), ['plannerDone'])
+  assert.deepEqual(f.notifications, [])
   assert.equal(f.status().status, 'committed')
 })

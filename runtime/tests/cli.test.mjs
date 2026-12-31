@@ -93,7 +93,10 @@ test('prepare 建独立 worktree/新分支且不改主工作区', () => {
   assert.equal(result.json.workflowArgs.models.planner.provider, 'feishu');
   assert.equal(result.json.workflowArgs.models.planner.model, 'gpt-6-astra');
   assert.equal(result.json.workflowArgs.subagentProvider, 'spawn');
-  assert.deepEqual(result.json.workflowArgs.retry, { enabled: true, maxRetries: 2, initialDelaySeconds: 5, backupOnInterrupt: false });
+  assert.deepEqual(result.json.workflowArgs.retry, { enabled: true, maxRetries: 3, initialDelaySeconds: 10, backupOnInterrupt: false });
+  assert.equal(result.json.workflowArgs.maxReviewRounds, 3);
+  assert.equal(result.json.workflowArgs.remote, 'origin');
+  assert.equal(result.json.workflowArgs.baseBranch, 'main');
   assert.equal(git(remote, ['for-each-ref', '--format=%(refname)', 'refs/heads']), '', 'prepare 不应推送');
 });
 

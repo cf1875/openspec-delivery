@@ -1,5 +1,11 @@
 # Compatibility and verification
 
+## Upgrade to 0.8.0
+
+- Missing `notifications` settings now select `builtin` with `inAppOnly: true`. Explicit settings are preserved. No checkpoint or model migration is required. To keep the previous integration, select `pharos` and enable the workflow event in Pharos. `off` silences only this plugin.
+- On DSH Desktop `0.4.0-rc.2`, the linked plugin reports `0.8.0`, the default notification configuration and an active built-in client connection. A connected client is not proof of a visible OS banner.
+- Built-in notifications require an authenticated DSH web client. The default is in-app alerts only. Turn off “Use in-app alerts only” and save to try desktop notifications first, with in-app alerts as a fallback. Without a web client, delivery and Git checks remain available. No new npm dependency is required.
+
 ## Local verification for 0.7.0
 
 - DSH Desktop `0.4.0-rc.1` and `0.4.0-rc.2`: verified local link activation, configuration reads, delivery status queries and settings page registration. These checks do not exercise real model requests or UI writes.
@@ -26,7 +32,8 @@ The installed upgrade index lists no migration for this step. The plugin still u
 
 ## Not yet verified
 
-- Clean-profile installation and npm upgrade from `0.6.0` to `0.7.0`;
+- Clean-profile installation and npm upgrade from `0.7.0` to `0.8.0`;
+- Real OS notification banners, focus recovery and click navigation across platforms;
 - Real end-to-end subagent delivery through a new Session (planner / developer / reviewer with real models);
 - Live `workflow/phase` delivery to `dsh-pharos` after reloading the updated plugin;
 - Plugin Manager visual rendering in English and Chinese;
@@ -38,7 +45,7 @@ The installed upgrade index lists no migration for this step. The plugin still u
 
 - DSH removed the native `workflow` and `ralph` tools together with `workflow/phase` events in the `v0.3.0-rc.3` upgrade line.
 - Since 0.5.0 the plugin no longer depends on the native workflow tool. `engine.mjs` drives the stages itself through `ctx.subagents.startActivation()` (DSH's subagent API, `0.4.0-rc.1`), passes each stage's configured `provider`/`model` via `agentOptions`, and calls the deterministic `finalizeRun` directly after review passes. `workflow.js` and `push-workflow.js` were removed.
-- Stage notifications still reuse `dsh-pharos`: the plugin only emits the `workflow/phase` Cordis event that `dsh-pharos` subscribes to when `workflowEvents` is enabled; no notification logic is reimplemented.
+- `workflow/phase` remains available only in the optional `pharos` mode. The default `builtin` mode uses a separate authenticated stream.
 
 ## Support policy
 

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "OpenSpec 交付",
-    "description": "输入 /openspec-delivery <需求> 启动方案、开发和独立审查。可按阶段选择模型、推理级别并设置自动重试。中断后用 status 查进度、resume 在原工作副本续跑。审查通过后提交到独立功能分支，推送前等待确认。"
+    "description": "输入 /openspec-delivery <需求> 启动方案、开发和独立审查。在「设置 → OpenSpec 交付」选择模型、重试和通知方式。默认内置通知，无需安装 dsh-pharos。用 status 查进度、resume 续跑。审查通过后提交到功能分支，推送前等待确认。"
   }
 }

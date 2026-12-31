@@ -4,7 +4,7 @@
  * DSH 0.3.0-rc.3 起移除了原生 workflow 工具，插件改为自己实现阶段编排：
  * Host 端的 engine.mjs 通过 DSH `ctx.subagents.startActivation()` 按阶段启动
  * 子代理（每个阶段读取配置的模型和推理级别），完成后由 lib.mjs 做确定性
- * finalize；阶段提醒仍以 workflow/phase 事件交给 dsh-pharos，不重复实现通知。
+ * finalize；默认向本插件的 Client 发通知，也可以交给 dsh-pharos 或关闭。
  */
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
@@ -12,7 +12,9 @@ import z from '@deepseek-ai/schemastery'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import manifest from './package.json' with { type: 'json' }
 import { getDeliveryStatus, runStoredDelivery } from './runtime/delivery.mjs'
-import { createPhaseNotifier } from './runtime/notify.mjs'
+import { DEFAULT_MAX_REVIEW_ROUNDS } from './runtime/engine.mjs'
+import { createDeliveryNotifier, DEFAULT_NOTIFICATIONS, NOTIFICATION_MODES } from './runtime/notify.mjs'
+import { createNotificationStream } from './runtime/notification-stream.mjs'
 import { normalizeRetry } from './runtime/retry.mjs'
 import {
   finalizeRun,
@@ -40,6 +42,13 @@ const DEFAULT_GIT = {
 }
 const DEFAULT_RETRY = normalizeRetry()
 
+const notificationFields = {
+  inAppOnly: '仅使用 DSH 页内提醒，不发送系统通知（内置通知）',
+  plannerDone: '方案完成', developerDone: '开发或返工完成', reviewerDone: '独立审查完成',
+  deliveryDone: '本地提交或推送成功', failure: '执行失败', paused: '交付暂停或需人工处理',
+  retry: '自动重试', start: '阶段开始', progress: '子任务进度', backgroundOnly: '仅在后台提示成功（内置通知）',
+}
+
 function routeSchema(role, title) {
   const defaults = DEFAULT_MODELS[role]
   return z.object({
@@ -63,13 +72,18 @@ export const Config = z.object({
     branchPrefix: z.string().default(DEFAULT_GIT.branchPrefix).description('自动创建功能分支的前缀；默认 feat/。'),
     worktreeRoot: z.string().default(DEFAULT_GIT.worktreeRoot).description('worktree 根目录；留空时使用 DSH 状态目录下的隔离目录。'),
   }).default(DEFAULT_GIT).volatile().description('独立 worktree、功能分支与 Git 远端策略。'),
-  maxReviewRounds: z.number().default(2).volatile().description('review 失败后的最大返工轮数，必须是 0 到 5 的整数。'),
+  maxReviewRounds: z.number().default(DEFAULT_MAX_REVIEW_ROUNDS).volatile().description('review 失败后的最大返工轮数，必须是 0 到 5 的整数。'),
   retry: z.object({
     enabled: z.boolean().default(DEFAULT_RETRY.enabled).description('自动重试可恢复的阶段技术故障。'),
     maxRetries: z.natural().max(5).default(DEFAULT_RETRY.maxRetries).description('最多自动重试次数（0–5），不含首次执行。'),
     initialDelaySeconds: z.number().min(1).max(60).step(1).default(DEFAULT_RETRY.initialDelaySeconds).description('首次自动重试等待秒数（1–60）。'),
     backupOnInterrupt: z.boolean().default(DEFAULT_RETRY.backupOnInterrupt).description('中断时额外备份工作副本改动。'),
   }).default(DEFAULT_RETRY).volatile().description('阶段技术重试和中断备份，独立于审查返工次数。'),
+  notifications: z.object({
+    mode: z.union(NOTIFICATION_MODES).default(DEFAULT_NOTIFICATIONS.mode).description('内置通知、dsh-pharos 或关闭。'),
+    ...Object.fromEntries(Object.entries(notificationFields).map(([key, label]) =>
+      [key, z.boolean().default(DEFAULT_NOTIFICATIONS[key]).description(label)])),
+  }).default({ ...DEFAULT_NOTIFICATIONS }).volatile().description('OpenSpec 交付通知，保存后按最新偏好发送。'),
   linkNodeModules: z.boolean().default(true).volatile().description('是否通过目录 symlink 复用主仓库 node_modules；失败时自动跳过，不降级为 junction。'),
   stateDir: z.string().default('').volatile().description('运行状态与 worktree 存储目录；留空时使用 $DSH_HOME/storages/openspec-delivery。'),
 })
@@ -190,17 +204,22 @@ async function requirePushApproval(context, exec, target) {
 }
 
 /** 创建插件工具集合；每个工具都复用同一份 lib.mjs 确定性实现与 DSH subagent 编排。 */
-function createTools(ctx, rawConfig) {
+function createTools(ctx, rawConfig, stream) {
+  const { publish } = stream
   // volatile 字段会原地更新：每次调用读取一次，不能在 apply 时永久缓存。
   const currentConfig = () => normalizeConfig(rawConfig)
+  const preferences = () => unwrapVolatile(rawConfig?.notifications)
   const log = (message) => {
     try { ctx?.logger?.warn?.(`[dsh-openspec-delivery] ${message}`) } catch { /* 日志不可用时忽略 */ }
   }
+  const notifier = (changeId, exec) => createDeliveryNotifier({
+    ctx, changeId, sessionId: exec?.agent?.session?.id, preferences, publish, log,
+  })
 
   return [
     defineTool({
       name: 'openspec_delivery_config',
-      description: 'Read the OpenSpec delivery version, default models, reasoning efforts, retry and Git settings.',
+      description: 'Read the OpenSpec delivery version, models, reasoning efforts, retry, notification and Git settings.',
       parameters: {},
       output: jsonOutput,
       async execute() {
@@ -211,6 +230,9 @@ function createTools(ctx, rawConfig) {
           git: runtimeConfig.git,
           maxReviewRounds: runtimeConfig.maxReviewRounds,
           retry: runtimeConfig.retry,
+          notifications: runtimeConfig.notifications,
+          builtinClientConnected: stream.connected(),
+          builtinStreamStatus: stream.status(),
           linkNodeModules: runtimeConfig.linkNodeModules,
           subagentProvider: runtimeConfig.subagentProvider,
           orchestration: 'plugin-subagent',
@@ -275,7 +297,7 @@ function createTools(ctx, rawConfig) {
         }
         return runStoredDelivery({
           ...deliveryTarget(ctx, exec.agent, target), resume, modelOverride,
-          config: currentConfig(), ctx, parent: exec.agent, signal: exec.signal, log,
+          config: currentConfig(), ctx, parent: exec.agent, signal: exec.signal, log, preferences, publish,
         })
       },
     }),
@@ -299,11 +321,19 @@ function createTools(ctx, rawConfig) {
         commitSubject: { type: 'string', description: 'Optional one-line Conventional Commit subject.' },
       },
       output: jsonOutput,
-      async execute(args) {
-        return finalizeRun({
-          change: args.changeId,
-          ...(args.commitSubject ? { 'commit-subject': args.commitSubject } : {}),
-        }, currentConfig())
+      async execute(args, exec) {
+        const notify = notifier(validateChangeId(args.changeId), exec)
+        try {
+          const result = finalizeRun({
+            change: args.changeId,
+            ...(args.commitSubject ? { 'commit-subject': args.commitSubject } : {}),
+          }, currentConfig())
+          if (!result.alreadyCommitted) notify(null, { kind: 'deliveryDone', stage: 'commit', outcome: 'committed' })
+          return result
+        } catch (error) {
+          notify(null, { kind: 'failure', stage: 'commit' })
+          throw error
+        }
       },
     }),
     defineTool({
@@ -338,14 +368,14 @@ function createTools(ctx, rawConfig) {
         }
         await requirePushApproval(ctx, exec, preview.workflowArgs)
         const { state } = loadRun(options, runtimeConfig)
-        const notify = createPhaseNotifier({ ctx, runId: state.runId, changeId: state.changeId, log })
-        if (state.status !== 'pushed') notify('已确认推送 → 正在推送分支 ' + state.branch)
+        const notify = notifier(state.changeId, exec)
+        if (state.status !== 'pushed') notify(null, { kind: 'start', stage: 'push' })
         try {
           const result = pushRun({ ...options, confirmed: args.confirmed }, runtimeConfig)
-          notify('分支 ' + state.branch + ' 已推送 → OpenSpec 交付全部完成')
+          if (!result.alreadyPushed) notify(null, { kind: 'deliveryDone', stage: 'push', outcome: 'pushed' })
           return result
         } catch (error) {
-          notify('推送未成功 → 请查看会话中的原因')
+          notify(null, { kind: 'failure', stage: 'push' })
           throw error
         }
       },
@@ -430,8 +460,8 @@ function commandRequest(ctx, agent, input) {
   }
 }
 
-/** Host loader entry。 */
-export function apply(ctx, rawConfig = {}) {
+/** Cordis 会将可构造的函数按类实例化；使用箭头函数让返回的清理回调在卸载时执行。 */
+export const apply = (ctx, rawConfig = {}) => {
   normalizeConfig(rawConfig) // 在装载时也校验初始配置。
   const disposers = []
   const log = (message) => {
@@ -485,6 +515,31 @@ export function apply(ctx, rawConfig = {}) {
     }
   }
 
+  const stream = createNotificationStream()
+  const mountStream = webCtx => {
+    const server = webCtx.webServer ?? getService(webCtx, 'webServer')
+    let timer, off, remaining = 3
+    function attach() {
+      try {
+        off = stream.register(server)
+      } catch {
+        // 热替换期间新旧实例可能短暂重叠。只等待旧实例自行卸载，不抢占同名路由。
+        if (stream.status() === 'duplicate-route' && remaining-- > 0) {
+          timer = setTimeout(attach, 500)
+          timer.unref?.()
+        } else log('built-in notification stream unavailable; delivery remains enabled')
+      }
+    }
+    attach()
+    return () => { clearTimeout(timer); off?.() }
+  }
+  // 由可选注入的子上下文拥有路由，同步释放连接，避免重组时残留旧 handler。
+  if (typeof ctx.inject === 'function') ctx.inject(['webServer'], mountStream)
+  else if (getService(ctx, 'webServer')) {
+    const dispose = mountStream(ctx)
+    if (dispose) disposers.push(dispose)
+  }
+
   registerWhenAvailable(ctx, 'tools', (toolCtx) => {
     const tools = getService(toolCtx, 'tools')
     if (!tools || typeof tools.register !== 'function') {
@@ -492,7 +547,7 @@ export function apply(ctx, rawConfig = {}) {
       return
     }
     try {
-      for (const tool of createTools(ctx, rawConfig)) {
+      for (const tool of createTools(ctx, rawConfig, stream)) {
         const dispose = tools.register(tool)
         if (typeof dispose === 'function') disposers.push(dispose)
       }

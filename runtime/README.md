@@ -16,11 +16,11 @@
 | `retry.mjs` | 异常分类、是否精简上下文、重试预算和退避时间 |
 | `git-guard.mjs` / `backup.mjs` | 工作树身份与候选提交树校验、可选本地补丁 |
 | `runner.mjs` | 把引擎的 `spawnAgent` 接到 DSH `ctx.subagents.startActivation()`，按阶段传模型与可选推理级别 |
-| `notify.mjs` | 广播 `dsh-pharos` 订阅的 `workflow/phase` 阶段事件（不实现 Toast/Webhook） |
+| `notify.mjs` / `notification-stream.mjs` | 结构化事件筛选、去重、内置只读通知流及按需广播 `workflow/phase` |
 | `cli.mjs` / `lib.mjs` | 确定性的 Git 与门禁：建 worktree/分支、校验 OpenSpec 产物、提交、确认后推送、状态读写 |
 | `config.json` | CLI 的三阶段模型与 Git 偏好（插件模式下以 Host Config 为准） |
 | `tests/` | 源码仓库中的自动化测试，不随 npm 包分发 |
-| `dsh-pharos`（现成插件） | 订阅 `workflow/phase` 发 Windows 原生 Toast；本流程不复制通知实现 |
+| `dsh-pharos`（可选） | 仅在选择 Pharos 模式时接收 `workflow/phase`，使用其自有通知渠道 |
 
 插件模式下，`openspec_delivery_prepare` / `openspec_delivery_run` 在 Host 端完成全部编排；主会话只需要发起 `run`、读取结果并向用户确认推送。没有插件时仍可以用 `cli.mjs` 做确定性的 `prepare` / `finalize` / `push`，但阶段编排（调用模型）只在插件内提供。
 
@@ -39,9 +39,9 @@
 | `models.developer` | 开发与 review 返工阶段（developer 子代理）的 `provider` / `model` |
 | `models.reviewer` | 独立只读 Code Review（reviewer 子代理）的 `provider` / `model` |
 
-其它配置：`maxReviewRounds`（默认 2，即最多 3 轮 review）、`git.remote` / `git.baseBranch` / `git.branchPrefix` / `git.worktreeRoot`、`linkNodeModules`、`stateDir`、`subagentProvider`（默认 `spawn`）。
+其它配置：`maxReviewRounds`（默认返工 3 次，即最多 4 轮 review）、`git.remote`（默认 `origin`）、`git.baseBranch`（默认留空自动判断）、`git.branchPrefix`（默认 `feat/`）、`git.worktreeRoot`、`linkNodeModules`、`stateDir`、`subagentProvider`（默认 `spawn`）。
 
-「异常恢复」设置按交付快照生效：`retry.enabled` 默认 `true`，`retry.maxRetries` 默认 2（0–5，不含首次尝试），`retry.initialDelaySeconds` 默认 5（1–60 秒），`retry.backupOnInterrupt` 默认 `false`。自动重试不是审查返工，每阶段、每轮单独计数。关闭自动重试仍能手动恢复。
+「异常恢复」设置按交付快照生效：`retry.enabled` 默认 `true`，`retry.maxRetries` 默认 3（0–5，不含首次尝试），`retry.initialDelaySeconds` 默认 10（1–60 秒），`retry.backupOnInterrupt` 默认 `false`。自动重试不是审查返工，每阶段、每轮单独计数。关闭自动重试仍能手动恢复。
 
 - 要换模型或推理级别：在设置页保存，或直接改 Host Config；下一次 `openspec_delivery_prepare` 生效。已创建的运行继续使用快照。
 - CLI：在 `config.json` 配置 `models.<role>.provider`、`model` 和可选的 `reasoningEffort`。
@@ -112,24 +112,26 @@
 
 Review 门禁：reviewer 返回 `verdict`、`issues`、`checks`、`tasksRemaining`；引擎只有当 `verdict=pass`、没有 critical/high、`tasksRemaining=0` 时才允许进入提交。达到返工上限后停在 `needs-human`，不提交、不推送，把问题与 worktree 交给人处理。
 
-## 阶段 Windows 弹窗
+## 消息通知
 
-- 通知仍由 **`dsh-pharos`**（本机 0.8.0）提供，本流程不实现通知通道。
-- 插件 Host 端在每个阶段广播 `workflow/phase` 事件（载荷与旧 DSH 原生 workflow 相同：`{ id, meta: { name: "OpenSpec 交付 · <changeId>", description } }` + 阶段标题）。dsh-pharos 在 `workflowEvents: true` 时于启动时订阅该事件并按其配置弹 Windows 原生 Toast。
-  - 唯一前提：`$DSH_HOME\profiles\<profile>\pharos.json` 中 `workflowEvents: true` 且 dsh-pharos 已加载；**首次开启 `workflowEvents` 后需重启 DSH** 才会建立订阅。`dsh-pharos` 未安装或关闭时流程照常执行，只是没有桌面提醒。
-- **这是 Windows 全局的系统 Toast，不是 DSH 页面内提示**：dsh-pharos 通过 WinRT `ToastNotificationManager`（AUMID `LeoCjw.DshPharos`）发通知。你切到浏览器、IDEA 等其它窗口，只要 DSH 仍在后台运行（可以最小化），阶段弹窗照样会出现在 Windows 右下角并留在通知中心。
-  - 只有完全退出 DSH 才会中断运行与通知；`workflow/phase` 通知不要求 DSH 在前台。
-  - 唯一可能「看不到」的是 Windows 侧拦截：通知权限关闭、专注助手/勿扰、或在系统里把 DSH 通知静音。
-- 你会看到类似（Windows 原生 Toast，点击凭据只按 dsh-pharos 自身逻辑跳转）：
-  - `工作流「OpenSpec 交付 · xxx」进入阶段：① 需求已确认 → 开始编写 OpenSpec 方案`
-  - `…进入阶段：① OpenSpec 方案完成 → 开始编码实现`
-  - `…进入阶段：② 编码实现完成 → 开始独立 Code Review`
-  - （返工）`…进入阶段：Code Review 第 1 轮未通过 → 退回修复（阻塞问题 N 个）`
-  - `…进入阶段：③ Code Review 通过 → 开始提交代码到 feat/xxx`
-  - `…进入阶段：④ 已提交 abcdef1234 → 等待你确认是否推送`
-  - （确认后）`…进入阶段：已确认推送 → 正在推送分支 feat/xxx` → `…进入阶段：分支 feat/xxx 已推送 → OpenSpec 交付全部完成`
-- 插件不再广播 `workflow/agent-start` / `workflow/agent-end`，因此不会再产生子代理启动/结束噪音；`pharos.json` 里针对 `keyword: "openspec-delivery:"` 的旧静默规则保留无妨（现在用不到）。
-- 没看到 Toast 时，先检查 dsh-pharos 是否启用、`pharos.json` 的 `workflowEvents`、是否重启过 DSH、Windows 通知权限/专注助手。**不要用重跑流程来排障**。
+在 **设置 → OpenSpec 交付 → 消息通知** 保存。`notifications` 为实时偏好，不写入交付快照。0.7.x 旧配置和断点不需要迁移。
+
+| 配置键（`notifications.*`） | 默认值 | 含义 |
+| --- | --- | --- |
+| `mode` | `builtin` | 仅一个出口：`builtin`、`pharos` 或 `off` |
+| `inAppOnly` | `true` | 仅内置模式：默认只显示 DSH 页内提醒，跳过 Windows 开关探测、系统授权和系统投递。显式设为 `false` 时优先使用系统通知。事件和前后台筛选不变 |
+| `plannerDone`、`developerDone`、`reviewerDone` | `true` | 方案、开发（含返工）、审查（通过或退回修复） |
+| `deliveryDone` | `true` | 本地提交完成等待确认；用户另行审批后的推送成功 |
+| `failure`、`paused` | `true` | 最终技术故障或提交/推送失败；人工阻塞、返工超限、取消或检查暂停。一次停止只产生一个对应事件 |
+| `retry`、`start`、`progress` | `false` | 自动退避、阶段开始或恢复、开发或返工的勾选计数。进度监听从下一次开发尝试生效，短时间连续写入合并；不包含任务正文 |
+| `backgroundOnly` | `true` | 仅内置模式成功结果受前后台限制。失败、暂停和退回修复不受此项限制 |
+
+- Host 只传递事件种类、静态中英文描述、必要计数及变更/会话标识。内置 Client 使用同源、需鉴权的 `GET /openspec-delivery/api/notifications/stream` 事件流，无历史重放。不会新增监听端口或向外部发送 Webhook。未连接客户端、独立 CLI 和缺少 Web 服务时不弹窗，不影响交付。
+- 同一只读地址在本机已登录客户端请求 `Accept: application/json` 时，仅返回 `windowsToastEnabled` 布尔值或 `null`。Windows 通过系统 `reg.exe query` 只读检查当前用户 `PushNotifications` 下的 `ToastEnabled`；查询失败、开关缺失或非 Windows 时视为未知。不读取其它通知偏好，不修改系统设置，不以远端 Host 的状态代替浏览器所在设备的状态。
+- 内置事件携带发送时的 `inAppOnly`；该标记或客户端已保存的偏好任一为真时直接走 `shell.overlay`。仅页内事件使用 SSE 的 `in-app` 事件名，防止尚未刷新的旧客户端误发系统通知。关闭该选项后，若检测到 Windows 总开关关闭，仍直接使用页内提醒。其余情况优先使用已授权的系统通知；不可用、报错、提前关闭或请求后 2 秒没有显示/点击回执时回退页内。系统勿扰仍可能隐藏已报告显示的横幅。
+- 「测试页内提醒」的普通、失败、中断三种预览仅在当前设置页显示，7 秒后消失，不占用真实消息队列。预览与「测试系统通知」分开，只有用户点击系统授权测试才请求权限。
+- Host 按单次运行的事件、阶段和轮次去重。Client 通过 Web Locks 与有限的同源随机 ID 记录减少重复，不保存通知正文。多个设备或禁用本地存储的窗口之间不能保证全局只显示一次。
+- `pharos` 只广播 `workflow/phase(info, title)`。在 Pharos 中开启 `workflowEvents` 和工作流事件总开关；首次启用后重启 DSH。外部渠道、发送时机及其独立的通用会话提醒由 Pharos 决定。未安装时不自动切换通道。`off` 不影响 DSH 审批或其他插件。
 
 ## worktree、分支与 node_modules
 
@@ -184,7 +186,7 @@ node $cli finalize --change <changeId> --commit-subject "feat: 中文一行"
 - **review 是“模型只读”而不是沙箱**：reviewer 可能被 prompt 禁止改文件，但它运行在完整工具面下；确定性门禁（产物存在、tasks 勾选、commit 格式、push 确认）在 CLI 里，review 本身的质量取决于模型与它真正跑了哪些检查。
 - **依赖环境**：DSH `0.4.0-rc.1+` 且 profile 提供 `subagents` 服务（默认 `spawn` 后端）；目标仓库需要 `openspec/` 目录；Git 需要本地 `user.name`/`user.email` 和可推送的 `origin`。
 - **shell 引号**：commit subject 不能包含双引号、反引号或 `$`；planner 生成的非法 subject 会回退为 `feat: 实现 <changeId>`，并由 CLI 再校验一次。
-- **阶段通知的点击**：dsh-pharos 的 workflow 帧以 runId 作为 sessionId，点击大概率不会像普通会话通知那样精确跳回；不要依赖通知点击导航。
+- **通知点击**：有父会话 ID 时尝试打开本次交付的调用会话；归档、删除或已退出 DSH 后可能无法跳转。点击提醒不授权推送。
 
 ## 验证
 

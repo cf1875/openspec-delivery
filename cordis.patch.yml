@@ -19,10 +19,23 @@
           baseBranch: ''
           branchPrefix: 'feat/'
           worktreeRoot: ''
-        maxReviewRounds: 2
+        maxReviewRounds: 3
         retry:
           enabled: true
-          maxRetries: 2
-          initialDelaySeconds: 5
+          maxRetries: 3
+          initialDelaySeconds: 10
           backupOnInterrupt: false
+        notifications:
+          mode: builtin
+          inAppOnly: true
+          plannerDone: true
+          developerDone: true
+          reviewerDone: true
+          deliveryDone: true
+          failure: true
+          paused: true
+          retry: false
+          start: false
+          progress: false
+          backgroundOnly: true
         linkNodeModules: true
